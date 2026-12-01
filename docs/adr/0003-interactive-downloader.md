@@ -90,6 +90,7 @@ pub struct DownloadPlan {
     pub threads: u8,
     pub max_chunk_size: u64,
     pub on_existing: ExistingFile,    // Overwrite | Resume | Fail
+    pub resume: Option<ResumeState>,  // see Layer 4; None for a fresh download
 }
 
 impl Downloader {
@@ -107,6 +108,9 @@ All `println!` calls leave the engine. The information moves into
 `RemoteFile`, the `Summary` return value, and reporter events. The CLI
 decides what to print.
 
+`Error` above is shorthand for the engine's existing
+`Box<dyn std::error::Error + Send + Sync>`.
+
 ### Layer 2: Aggregate progress and richer events
 
 New `ProgressReporter` hooks get **default no-op bodies**, so existing
@@ -122,8 +126,13 @@ pub trait ProgressReporter: Send + Sync {
     fn on_plan(&self, _remote: &RemoteFile, _chunks: usize, _workers: usize) {}
     fn on_retry(&self, _chunk_index: usize, _attempt: u32, _err: &str) {}
     fn on_state(&self, _state: DownloadState) {} // Running/Paused/Cancelling/Done
+    fn on_chunk_written(&self, _chunk_index: usize) {} // data flushed to disk (Layer 4)
 }
 ```
+
+The dashboard is a new reporter in `furl-cli`. The simpler
+`GraphicalProgressReporter` in `furl-core` (behind the `progress`
+feature) stays as it is for library users.
 
 The CLI's reporter becomes a dashboard rather than a stack of bars:
 
@@ -143,8 +152,11 @@ The CLI's reporter becomes a dashboard rather than a stack of bars:
 
 - One **total** bar, with speed, ETA, and counters, is always shown.
 - **Worker lanes** (one per *worker*, not per chunk) show what is in
-  flight. Their number is bounded by `threads`. A lane is reused when
-  its worker pulls the next chunk.
+  flight. Their number is bounded by `threads`. Reporter events carry
+  chunk indices, not worker ids, so the reporter keeps a pool of lanes:
+  `on_start` takes a free lane for the chunk and `on_finish` releases
+  it. At most `threads` chunks run at once, so the pool never runs out
+  and the engine does not need to change.
 - On a terminal narrower than ~80 columns, or with `--compact`, only
   the total bar is shown.
 - When stderr is not a TTY, the output is plain line logging (no
@@ -174,14 +186,22 @@ How the engine honours each action:
 - Each worker waits on the `watch` before its next `stream.next()` read.
 - In-flight bytes stay buffered in memory.
 - If the server drops the idle connection, the chunk retries from
-  `start + downloaded`.
+  `start + downloaded` and appends to what is already buffered.
+- A download without range support (unknown size, single stream)
+  cannot continue from the middle. If its connection drops while
+  paused, it restarts from zero, and the user is told.
 
 #### Cancel (`c` / `q` / Ctrl+C)
 
-- Workers stop pulling new indices and drop their streams.
+- Workers stop pulling new indices. A worker in the middle of a chunk
+  leaves it through `tokio::select!` on the control `watch` and drops
+  its stream; that chunk's buffered bytes are discarded.
 - With `keep_partial`, the file and resume state are kept (see
   Layer 4).
 - Without it, the existing cleanup path deletes the file.
+- Outside a terminal there is no raw mode, so Ctrl+C arrives as a
+  normal signal. The CLI handles it with `tokio::signal::ctrl_c()` and
+  maps it to `cancel(keep_partial = true)` too.
 
 #### Retry (automatic)
 
@@ -190,41 +210,104 @@ How the engine honours each action:
 - The download fails only after the last retry, replacing today's abort
   on the first error.
 
+#### What a failure leaves behind
+
+Today `fetch_into` deletes the file on any error, so that an error page
+(for example a `401` body) is never saved as the download. That stays
+true for errors that mean the response is not the file, and changes for
+errors that are worth retrying later:
+
+- **4xx responses** (`401`, `403`, `404`, …): the file and resume state
+  are deleted, as today.
+- **Network errors and 5xx** that outlast the retries: the partial file
+  and resume state are kept, so the download can be resumed once the
+  server or network recovers.
+
 The CLI reads keys with `crossterm::event::EventStream` in a
 `tokio::select!` alongside the download future. Keys are enabled only
 when stdin **and** stderr are TTYs and `--no-input` is not set.
 
 **Raw-mode caveats** (these must be handled, not discovered later):
 
-- Raw mode stops the terminal from turning `\n` into `\r\n`. Any stray
-  `println!` produces staircase output. This is one more reason Layer 1
-  removes the engine's prints.
-- Raw mode disables SIGINT, so Ctrl+C arrives as a key event. Map it to
-  `cancel(keep_partial = true)`.
+- On Linux and macOS, crossterm's raw mode also turns off output
+  processing, so the terminal stops turning `\n` into `\r\n`. Any stray
+  `println!` produces staircase output, which is one more reason Layer 1
+  removes the engine's prints. On Windows, raw mode only changes input.
+- **indicatif may be affected too.** It draws its multi-line view with
+  `\n`, so the dashboard itself could staircase on Unix. This is
+  unverified. **Build a small test before starting Layer 3.** If it
+  breaks, there are two options:
+  - turn output processing (`OPOST`) back on after enabling raw mode,
+    on Unix only; or
+  - skip full raw mode and turn off only line buffering and echo
+    (`ICANON`, `ECHO`). This keeps output processing and leaves Ctrl+C
+    as a normal signal.
+- Full raw mode disables SIGINT, so Ctrl+C arrives as a key event. Map
+  it to `cancel(keep_partial = true)`.
 - Raw mode must be restored on every exit path: a guard type with
   `Drop`, plus a panic hook.
 
-### Layer 4: Resume (furl-core)
+### Layer 4: Resume (engine in furl-core, file in furl-cli)
 
-Next to `file.iso`, a sidecar `file.iso.furl` (TOML, reusing
-`toml_edit`/`serde` from the CLI side, or a tiny hand-written format in
-core) records:
+Resuming is split so that `furl-core` stays free of new dependencies:
+the engine knows *how* to resume, and the CLI decides *where* the state
+is saved.
+
+**In furl-core**, the engine takes the saved state as plain data and
+reports progress through a hook. It never reads or writes the file
+itself:
+
+```rust
+pub struct ResumeState {
+    pub size: u64,
+    pub chunk_size: u64,            // chunk size of the original run
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub completed: Vec<usize>,      // chunk indices fully written
+}
+```
+
+- `DownloadPlan::resume` carries it. The engine skips the completed
+  chunks and downloads the rest.
+- `on_chunk_written(index)` fires after each chunk's `write_all` +
+  `flush`, so the caller knows exactly what is safely on disk.
+- **The saved `chunk_size` is reused, never recomputed.** Chunk size
+  depends on the thread count
+  (`min(file_size / threads, max_chunk_size)`), so resuming with a
+  different `-t` would otherwise map the saved chunk indices to
+  different byte ranges and corrupt the file. Only the number of
+  workers changes on resume.
+- Resume works at **chunk granularity**, which matches the engine
+  buffering each chunk in memory before writing.
+
+**In furl-cli**, a sidecar `file.iso.furl` next to `file.iso` stores the
+state as TOML, using the `toml_edit`/`serde` the CLI already has:
 
 ```toml
 url = "https://…"
 size = 4080218112
+chunk_size = 10485760
 etag = "\"5f3a…\""
 last_modified = "Tue, 10 Nov 2026 …"
-max_chunk_size = 10485760
 completed = [0, 1, 2, 5, 6, 9]   # chunk indices fully written
 ```
 
-- The sidecar is written after each chunk's `write_all` + `flush`.
-  Resume works at **chunk granularity**, which matches the engine
-  buffering each chunk in memory before writing.
-- On resume, re-probe with `If-Range: <etag or last_modified>`. If the
-  validator or size changed, restart from scratch and tell the user.
+- The CLI rewrites the sidecar on each `on_chunk_written` (temp file +
+  rename, as in Layer 5).
 - The sidecar is deleted on success.
+
+**Checking that the server's file has not changed:**
+
+- On resume, the CLI sends a **normal probe** and compares its size,
+  ETag, and Last-Modified with the sidecar. If any of them changed, the
+  download restarts from scratch and the user is told.
+- `If-Range` is **not** sent on the probe. The probe asks for
+  `bytes=0-0`, and with a changed file the server would answer `200`
+  and start sending the whole file.
+- Each chunk request carries `If-Range: <etag or last_modified>` as a
+  guard. If the file changes mid-download, the server answers `200`
+  instead of `206`. The engine treats that as "file changed", aborts,
+  and restarts from scratch.
 - Resume needs `accepts_ranges`. Without range support, "resume"
   quietly falls back to "overwrite".
 
@@ -291,7 +374,13 @@ that need attention.
 
 `furl resume <id>` re-runs the download with the record's URL and
 destination, and Layer 4's sidecar does the rest. IDs can be shortened
-to any unique prefix, as with git.
+to any unique prefix, as with git. IDs are 6 hex characters hashed from
+the destination and start time with std's hasher, so no random-number
+crate is needed; a clash with an existing record is simply rehashed.
+
+For a download that used Basic Authentication, the record keeps the
+**username only**. `furl resume` asks for the password again with the
+existing `rpassword` prompt.
 
 This layer belongs to the `furl` binary only. `furl-core` does not
 change: the CLI builds its records from the Layer 2 reporter events.
@@ -300,13 +389,18 @@ that run the `furl` binary are recorded.
 
 #### Storage: one file per download
 
-Records live in one central folder per user, found with `dirs`:
+Records live in one central folder per user, found with
+`dirs::data_local_dir()`:
 
 ```text
-~/.local/share/furl/downloads/     (Linux; %APPDATA%\furl\downloads on Windows)
+~/.local/share/furl/downloads/     (Linux; %LOCALAPPDATA%\furl\downloads on Windows)
   a3f9c2.toml
   7c1e08.toml
 ```
+
+`data_local_dir()` is used rather than `data_dir()` because on Windows
+the latter is the *roaming* AppData folder, which can follow a user to
+other machines, while these paths only make sense on this one.
 
 ```toml
 id = "a3f9c2"
@@ -315,11 +409,17 @@ dest = "/home/me/Downloads/ubuntu-26.04-desktop-amd64.iso"
 state = "running"     # running | paused | stopped | completed | failed | cancelled
 size = 4080218112     # omitted when unknown
 downloaded = 2480000000
+username = "alice"    # only when Basic Authentication was used; never a password
 pid = 48213
-started_at = "2026-12-01T10:02:11Z"
-updated_at = "2026-12-01T10:03:40Z"   # heartbeat
+started_at = 1764583331   # Unix seconds
+updated_at = 1764583420   # Unix seconds; heartbeat
 error = ""            # set when state = "failed"
 ```
+
+Timestamps are Unix seconds rather than TOML date-times. Writing a
+date-time from `SystemTime`, and showing "2 h ago", would otherwise need
+a date crate such as `time` or `chrono`; with plain seconds, both are a
+few lines of arithmetic.
 
 - Each `furl` process writes **only its own file**, so concurrent
   downloads never write the same file.
@@ -327,6 +427,10 @@ error = ""            # set when state = "failed"
   so a crash never leaves a half-written record.
 - A running download rewrites its record about every 2 seconds. This
   heartbeat also gives `furl list` live progress.
+- **The heartbeat runs on its own timer** (`tokio::time::interval`), not
+  on progress events. A paused download sends no progress events, so an
+  event-driven heartbeat would stop and the download would wrongly show
+  as `interrupted` after ~10 seconds.
 - `furl list` reads the folder and sorts by `updated_at`. It never
   searches the filesystem, so it stays fast no matter where files went.
 - Uses `toml_edit` and `serde`, which `furl-cli` already depends on. No
@@ -349,7 +453,9 @@ cannot report its own crash:
 - **completed**, **failed**, **cancelled**: shown as stored.
 - **missing**: a completed download whose file no longer exists.
 - **not resumable**: an interrupted download whose partial file or
-  sidecar no longer exists.
+  sidecar no longer exists, or whose server does not support ranges.
+- A **failed** download that kept its partial file (network error or
+  5xx, see Layer 3) can also be picked up with `furl resume`.
 
 A stale heartbeat is used instead of checking whether `pid` is alive,
 because the OS reuses process IDs. `pid` is kept for display and
@@ -374,7 +480,7 @@ The record stores where the file went, so a download under `/home`,
   to the same path, furl reuses it and resumes instead of creating a
   duplicate. The full path identifies an active download.
 - **WSL and Windows keep separate lists.** Linux `furl` in WSL uses
-  `~/.local/share/furl`, Windows `furl.exe` uses `%APPDATA%\furl`, and
+  `~/.local/share/furl`, Windows `furl.exe` uses `%LOCALAPPDATA%\furl`, and
   neither can use the other's paths. This is documented, not fixed.
 - **`sudo furl` writes to root's list**, not the user's. Documented.
 
@@ -385,7 +491,9 @@ went.
 
 - `user:pass@` is removed from URLs before they are saved. Passwords
   from `-u` are never written to disk, as today.
-- The list folder is created readable only by its owner (`0700`).
+- On Unix, the list folder is created readable only by its owner
+  (`0700`). On Windows, the user-profile folder's default permissions
+  already limit it to the user.
 - `--no-history` and a `history = false` config option skip recording,
   for scripts and apps that call the `furl` binary.
 
@@ -654,8 +762,11 @@ can read the same records.
    its own.
 3. **`--on-existing` + conflict prompt**: closes the silent-overwrite
    gap.
-4. **Layer 3**: `DownloadControl`, key handling, chunk retries.
-5. **Layer 4 + `-i` wizard**: resume sidecar and the full pre-flight.
+4. **Layer 3**: `DownloadControl`, key handling, chunk retries. Start
+   with the raw-mode test from the Layer 3 caveats, since its result
+   decides how keys are read.
+5. **Layer 4 + `-i` wizard**: `ResumeState` in the engine, the sidecar
+   in the CLI, and the full pre-flight.
 6. **Layer 5**: download history, `furl list`, and `furl resume`. Needs
    Layer 4 for anything to be resumable.
 7. **Home screen**: bare `furl` behaviour and the shared row format.
@@ -664,8 +775,11 @@ can read the same records.
 
 Steps 1–5 can be tested against the existing in-process HTTP server in
 `crates/furl-core/tests/` (pause/resume, cancel with and without
-`keep_partial`, retry on an injected 5xx, sidecar round-trip). Steps 6
-and 7 are tested in `furl-cli` against a temporary history folder
-(status derivation from stale heartbeats, missing files, duplicate
+`keep_partial`, retry on an injected 5xx, 4xx vs 5xx cleanup, skipping
+completed chunks from a `ResumeState`, resuming with a different thread
+count, and aborting when a chunk request with `If-Range` gets `200`).
+The sidecar round-trip and steps 6 and 7 are tested in `furl-cli`
+against a temporary folder (status derivation from stale heartbeats, a
+paused download staying `paused`, missing files, duplicate
 destinations, credential stripping, which home-screen state is chosen,
 and the non-terminal exit code).

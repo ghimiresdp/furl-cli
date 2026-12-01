@@ -26,6 +26,9 @@ const _1MB: u64 = 1024 * 1024;
 const _10MB: u64 = 10 * 1024 * 1024;
 
 pub trait ProgressReporter: Send + Sync {
+    /// Called once before a chunk starts downloading. `total_bytes` is `0`
+    /// when the size is unknown (the server sent no `Content-Range`), in
+    /// which case the whole file is streamed as chunk `0`.
     fn on_start(&self, chunk_index: usize, total_bytes: u64);
     fn on_progress(&self, chunk_index: usize, bytes_downloaded: u64);
     fn on_finish(&self, chunk_index: usize);
@@ -286,10 +289,15 @@ impl Downloader {
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let client = reqwest::Client::new();
         let mut builder = self.get_request(&client);
-        if let Some((start, end)) = range {
-            builder = builder.header(RANGE, &format!("bytes={start}-{end}"));
-            reporter.on_start(chunk_index.unwrap_or(0), end - start + 1);
-        }
+        let total_bytes = match range {
+            Some((start, end)) => {
+                builder = builder.header(RANGE, &format!("bytes={start}-{end}"));
+                end - start + 1
+            }
+            // unknown size: reporters show a spinner instead of a bar
+            None => 0,
+        };
+        reporter.on_start(chunk_index.unwrap_or(0), total_bytes);
         let response = check_status(builder.send().await?)?;
         let mut stream = response.bytes_stream();
         let mut downloaded = 0u64;

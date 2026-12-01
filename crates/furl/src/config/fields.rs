@@ -21,10 +21,11 @@ pub fn set(config: DownloadConfig, key: &str, value: &str) -> Result<DownloadCon
         "max_chunk_size" => parse_size(value)
             .map(|v| config.set_max_chunk_size(v))
             .map_err(|err| format!("invalid value for max_chunk_size: {err}")),
-        "threads" => value
-            .parse()
-            .map(|v| config.set_threads(v))
-            .map_err(|err| format!("invalid value for threads: {err}")),
+        "threads" => match value.parse::<u8>() {
+            Ok(0) => Err("invalid value for threads: must be between 1 and 255".to_string()),
+            Ok(v) => Ok(config.set_threads(v)),
+            Err(err) => Err(format!("invalid value for threads: {err}")),
+        },
         _ => Err(format!("unknown configuration key '{key}'")),
     }
 }
@@ -110,6 +111,7 @@ mod tests {
         assert!(set(DownloadConfig::default(), "not_a_real_key", "1").is_err());
         assert!(set(DownloadConfig::default(), "threads", "not-a-number").is_err());
         assert!(set(DownloadConfig::default(), "threads", "9999").is_err());
+        assert!(set(DownloadConfig::default(), "threads", "0").is_err());
     }
 
     #[test]

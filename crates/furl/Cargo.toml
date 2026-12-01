@@ -7,7 +7,6 @@ license.workspace = true
 publish = true
 readme = "README.md"
 authors = ["Sudip Ghimire"]
-homepage = "https://github.com/ghimiresdp/furl-cli"
 repository = "https://github.com/ghimiresdp/furl-cli"
 keywords = ["downloader", "cli", "multithreaded", "http"]
 categories = ["command-line-utilities", "network-programming"]

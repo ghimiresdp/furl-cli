@@ -7,7 +7,6 @@ license.workspace = true
 publish = true
 readme = "README.md"
 authors = ["Sudip Ghimire"]
-homepage = "https://github.com/ghimiresdp/furl-cli"
 repository = "https://github.com/ghimiresdp/furl-cli"
 keywords = [
   "downloader",
@@ -29,7 +28,6 @@ serde = ["dep:serde"]
 [dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 futures-util = "0.3.32"
-regex = "1.12.3"
 reqwest = { version = "0.13.4", features = ["json", "stream"] }
 
 # optional dependencies for features

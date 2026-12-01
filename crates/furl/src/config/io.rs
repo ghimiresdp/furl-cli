@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use furl_core::DownloadConfig;
 
@@ -40,13 +40,39 @@ fn load_config_from(path: &PathBuf) -> DownloadConfig {
         }
     };
 
-    toml_edit::de::from_str(&contents).unwrap_or_else(|err| {
+    let config = toml_edit::de::from_str(&contents).unwrap_or_else(|err| {
         eprintln!(
             "Warning: could not parse config file at {}: {err}. Using defaults.",
             path.display()
         );
         DownloadConfig::default()
-    })
+    });
+
+    with_valid_values(config, path)
+}
+
+/// Replaces values a hand-edited config file can hold but furl can't use
+/// (`threads = 0`, `max_chunk_size = 0`) with their defaults, warning about
+/// each one. `furl config <key> <value>` and the CLI flags already reject
+/// these.
+fn with_valid_values(mut config: DownloadConfig, path: &Path) -> DownloadConfig {
+    let defaults = DownloadConfig::default();
+    let warn = |key: &str, default: &dyn std::fmt::Display| {
+        eprintln!(
+            "Warning: {key} in config file at {} must be at least 1. Using the default ({default}).",
+            path.display()
+        );
+    };
+
+    if config.threads == 0 {
+        warn("threads", &defaults.threads);
+        config.threads = defaults.threads;
+    }
+    if config.max_chunk_size == 0 {
+        warn("max_chunk_size", &defaults.max_chunk_size);
+        config.max_chunk_size = defaults.max_chunk_size;
+    }
+    config
 }
 
 /// Writes `config` to `path` as TOML, creating the parent directory if
@@ -175,6 +201,27 @@ mod tests {
             config.max_chunk_size,
             DownloadConfig::default().max_chunk_size
         );
+
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn load_config_from_replaces_zero_values_with_defaults() {
+        let path = temp_config_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "threads = 0\nmax_chunk_size = 0\ndownload_dir = \"/tmp\"\n",
+        )
+        .unwrap();
+
+        let config = load_config_from(&path);
+
+        let defaults = DownloadConfig::default();
+        assert_eq!(config.threads, defaults.threads);
+        assert_eq!(config.max_chunk_size, defaults.max_chunk_size);
+        // valid values are kept
+        assert_eq!(config.download_dir, PathBuf::from("/tmp"));
 
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }

@@ -24,8 +24,14 @@ use super::config::DownloadConfig;
 
 const _1MB: u64 = 1024 * 1024;
 const _10MB: u64 = 10 * 1024 * 1024;
+/// How much downloaded data a chunk holds in memory before writing it to the
+/// file.
+const WRITE_BUFFER_SIZE: u64 = _1MB;
 
 pub trait ProgressReporter: Send + Sync {
+    /// Called once before a chunk starts downloading. `total_bytes` is `0`
+    /// when the size is unknown (the server sent no `Content-Range`), in
+    /// which case the whole file is streamed as chunk `0`.
     fn on_start(&self, chunk_index: usize, total_bytes: u64);
     fn on_progress(&self, chunk_index: usize, bytes_downloaded: u64);
     fn on_finish(&self, chunk_index: usize);
@@ -178,6 +184,38 @@ pub fn extract_filename_from_url(url: &str) -> Option<String> {
     None
 }
 
+/// Writes `data` into the shared `file` starting at byte `offset`.
+async fn write_at(
+    file: &Mutex<File>,
+    offset: u64,
+    data: &[u8],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let mut f = file.lock().await;
+    f.seek(SeekFrom::Start(offset)).await?;
+    f.write_all(data).await?;
+    Ok(())
+}
+
+/// Splits `file_size` bytes into inclusive `(start, end)` byte ranges of at
+/// most `chunk_size` bytes each, as used by the HTTP `Range` header. The
+/// last range ends at `file_size - 1`, the last byte of the file.
+///
+/// A `chunk_size` of `0` is treated as `1`, so the split always terminates.
+fn split_ranges(file_size: u64, chunk_size: u64) -> Vec<(u64, u64)> {
+    let chunk_size = chunk_size.max(1);
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < file_size {
+        let end = min(start.saturating_add(chunk_size), file_size) - 1;
+        ranges.push((start, end));
+        start = end + 1;
+    }
+    ranges
+}
+
 /// Reduces a filename suggested by the server (or derived from the url) to a
 /// bare file name, so it can never point outside the download directory.
 ///
@@ -269,19 +307,36 @@ impl Downloader {
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let client = reqwest::Client::new();
         let mut builder = self.get_request(&client);
-        if let Some((start, end)) = range {
-            builder = builder.header(RANGE, &format!("bytes={start}-{end}"));
-            reporter.on_start(chunk_index.unwrap_or(0), end - start + 1);
-        }
+        let total_bytes = match range {
+            Some((start, end)) => {
+                builder = builder.header(RANGE, &format!("bytes={start}-{end}"));
+                end - start + 1
+            }
+            // unknown size: reporters show a spinner instead of a bar
+            None => 0,
+        };
+        reporter.on_start(chunk_index.unwrap_or(0), total_bytes);
         let response = check_status(builder.send().await?)?;
         let mut stream = response.bytes_stream();
         let mut downloaded = 0u64;
-        let mut chunk_data = Vec::new();
+        // a whole-file (unranged) download starts at the beginning
+        let start = range.map_or(0, |(start, _)| start);
+        // data received but not yet written; written out once it reaches
+        // WRITE_BUFFER_SIZE, so memory stays bounded however large the chunk
+        let mut pending = Vec::new();
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
-            chunk_data.extend_from_slice(&chunk);
+            pending.extend_from_slice(&chunk);
             downloaded += chunk.len() as u64;
+
+            if pending.len() as u64 >= WRITE_BUFFER_SIZE {
+                if let Some(file) = &file {
+                    let offset = start + downloaded - pending.len() as u64;
+                    write_at(file, offset, &pending).await?;
+                }
+                pending.clear();
+            }
 
             reporter.on_progress(chunk_index.unwrap_or(0), downloaded);
 
@@ -294,16 +349,12 @@ impl Downloader {
             }
         }
 
-        // Write to file at correct position; a whole-file (unranged)
-        // download starts at the beginning
-        if let Some(file) = file {
-            let start = range.map_or(0, |(start, _)| start);
-            let mut f = file.lock().await;
-            f.seek(SeekFrom::Start(start)).await?;
-            f.write_all(&chunk_data).await?;
+        if let Some(file) = &file {
+            let offset = start + downloaded - pending.len() as u64;
+            write_at(file, offset, &pending).await?;
             // tokio's File writes in the background; flush so the data is on
             // disk before `download` returns
-            f.flush().await?;
+            file.lock().await.flush().await?;
         }
 
         reporter.on_finish(chunk_index.unwrap_or(0));
@@ -393,9 +444,10 @@ impl Downloader {
             // this helps seeking to the position and writing the chunk at that position
             file.lock().await.set_len(file_size).await?;
 
-            let mut start = 0;
-            // Determine chunk size: default to per-thread slice, cap at 10 MB for memory,
-            // or use full file if smaller than 1 MB (no threading benefit).
+            // Determine chunk size: default to per-thread slice, capped at
+            // `max_chunk_size` so large files are split into more, retryable
+            // requests, or use full file if smaller than 1 MB (no threading
+            // benefit).
             let chunk_size = if file_size < _1MB {
                 println!("ℹ️ The file is smaller than 1 MB, so skipping threads.");
                 file_size
@@ -404,11 +456,11 @@ impl Downloader {
             };
 
             // split chunks to download
-            while start < file_size {
-                let end = min(start + chunk_size, file_size);
-                self.chunks.lock().await.push(Chunk::new(start, end));
-                start = end + 1;
-            }
+            self.chunks.lock().await.extend(
+                split_ranges(file_size, chunk_size)
+                    .into_iter()
+                    .map(|(start, end)| Chunk::new(start, end)),
+            );
 
             let num_chunks = self.chunks.lock().await.len();
             println!("Created {} chunks for download", num_chunks);
@@ -539,6 +591,29 @@ mod tests {
         );
         let size = headers.extract_file_size().unwrap();
         assert_eq!(size, 12345u64);
+    }
+
+    #[test]
+    fn test_split_ranges_covers_every_byte_exactly_once() {
+        assert_eq!(split_ranges(10, 4), vec![(0, 3), (4, 7), (8, 9)]);
+        assert_eq!(split_ranges(8, 4), vec![(0, 3), (4, 7)]);
+        assert_eq!(split_ranges(5, 10), vec![(0, 4)]);
+        assert_eq!(split_ranges(1, 1), vec![(0, 0)]);
+        assert!(split_ranges(0, 4).is_empty());
+    }
+
+    #[test]
+    fn test_split_ranges_last_range_ends_at_last_byte() {
+        let ranges = split_ranges(25_000_000, 3_125_000);
+        assert_eq!(ranges.len(), 8);
+        assert_eq!(ranges.last(), Some(&(21_875_000, 24_999_999)));
+        let total: u64 = ranges.iter().map(|(s, e)| e - s + 1).sum();
+        assert_eq!(total, 25_000_000);
+    }
+
+    #[test]
+    fn test_split_ranges_zero_chunk_size_terminates() {
+        assert_eq!(split_ranges(3, 0), vec![(0, 0), (1, 1), (2, 2)]);
     }
 
     #[test]

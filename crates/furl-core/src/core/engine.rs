@@ -136,8 +136,12 @@ impl HeaderUtils for HeaderMap {
     fn extract_filename(&self) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         if let Some(disposition) = &self.get(CONTENT_DISPOSITION) {
             let value = disposition.to_str()?;
-            if let Some(filename) = value.split("filename=").nth(1) {
-                return Ok(filename.trim_matches('"').to_string());
+            if let Some(filename) = value
+                .split("filename=")
+                .nth(1)
+                .and_then(|name| sanitize_filename(name.trim_matches('"')))
+            {
+                return Ok(filename);
             }
         }
         Err(Box::from("Unable to extract filename".to_owned()))
@@ -167,12 +171,29 @@ impl HeaderUtils for HeaderMap {
 pub fn extract_filename_from_url(url: &str) -> Option<String> {
     if let Ok(parsed_url) = Url::parse(url)
         && let Some(segment) = parsed_url.path_segments().and_then(|mut s| s.next_back())
-        && !segment.is_empty()
     {
-        return Some(segment.to_string());
+        return sanitize_filename(segment);
     }
 
     None
+}
+
+/// Reduces a filename suggested by the server (or derived from the url) to a
+/// bare file name, so it can never point outside the download directory.
+///
+/// Anything up to the last `/`, `\` or `:` is dropped, which removes parent
+/// directories (`../`), absolute paths (`/etc/x`, `C:\x`) and drive
+/// prefixes (`C:x`) on every platform. Control characters are removed.
+/// Returns `None` when nothing usable is left (empty, `.` or `..`).
+fn sanitize_filename(name: &str) -> Option<String> {
+    let base = name.rsplit(['/', '\\', ':']).next().unwrap_or_default();
+    let base: String = base.chars().filter(|c| !c.is_control()).collect();
+    let base = base.trim();
+
+    match base {
+        "" | "." | ".." => None,
+        _ => Some(base.to_string()),
+    }
 }
 
 impl Downloader {
@@ -518,6 +539,84 @@ mod tests {
         );
         let size = headers.extract_file_size().unwrap();
         assert_eq!(size, 12345u64);
+    }
+
+    #[test]
+    fn test_sanitize_filename_keeps_plain_names() {
+        assert_eq!(sanitize_filename("file.bin"), Some("file.bin".to_string()));
+        assert_eq!(sanitize_filename(".hidden"), Some(".hidden".to_string()));
+        assert_eq!(
+            sanitize_filename("my report.pdf"),
+            Some("my report.pdf".to_string())
+        );
+    }
+
+    #[test]
+    fn test_sanitize_filename_strips_directories() {
+        for name in [
+            "../escaped.txt",
+            "../../escaped.txt",
+            "/etc/escaped.txt",
+            "dir/sub/escaped.txt",
+            "..\\..\\escaped.txt",
+            "C:\\Windows\\escaped.txt",
+            "C:escaped.txt",
+            "\\\\server\\share\\escaped.txt",
+        ] {
+            assert_eq!(
+                sanitize_filename(name),
+                Some("escaped.txt".to_string()),
+                "input: {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sanitize_filename_rejects_unusable_names() {
+        for name in ["", " ", ".", "..", "../", "/", "dir/..", "..\\", "\n"] {
+            assert_eq!(sanitize_filename(name), None, "input: {name:?}");
+        }
+    }
+
+    #[test]
+    fn test_sanitize_filename_removes_control_characters() {
+        assert_eq!(
+            sanitize_filename("fi\0le\r\n.bin"),
+            Some("file.bin".to_string())
+        );
+    }
+
+    #[test]
+    fn test_header_extract_filename_rejects_path_traversal() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_DISPOSITION,
+            "attachment; filename=\"../../escaped.txt\""
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(headers.extract_filename().unwrap(), "escaped.txt");
+
+        // nothing usable left: falls through to the url-based name
+        headers.insert(
+            reqwest::header::CONTENT_DISPOSITION,
+            "attachment; filename=\"..\"".parse().unwrap(),
+        );
+        assert!(headers.extract_filename().is_err());
+    }
+
+    #[test]
+    fn test_extract_filename_from_url_never_escapes() {
+        // `..` segments are normalized away by url parsing; encoded slashes
+        // stay part of a single, literal file name
+        assert_eq!(
+            extract_filename_from_url("https://example.com/a/../file.txt"),
+            Some("file.txt".to_string())
+        );
+        assert_eq!(
+            extract_filename_from_url("https://example.com/..%2Fescaped.txt"),
+            Some("..%2Fescaped.txt".to_string())
+        );
     }
 
     #[test]

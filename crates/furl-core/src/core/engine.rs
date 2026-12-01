@@ -178,6 +178,23 @@ pub fn extract_filename_from_url(url: &str) -> Option<String> {
     None
 }
 
+/// Splits `file_size` bytes into inclusive `(start, end)` byte ranges of at
+/// most `chunk_size` bytes each, as used by the HTTP `Range` header. The
+/// last range ends at `file_size - 1`, the last byte of the file.
+///
+/// A `chunk_size` of `0` is treated as `1`, so the split always terminates.
+fn split_ranges(file_size: u64, chunk_size: u64) -> Vec<(u64, u64)> {
+    let chunk_size = chunk_size.max(1);
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < file_size {
+        let end = min(start.saturating_add(chunk_size), file_size) - 1;
+        ranges.push((start, end));
+        start = end + 1;
+    }
+    ranges
+}
+
 /// Reduces a filename suggested by the server (or derived from the url) to a
 /// bare file name, so it can never point outside the download directory.
 ///
@@ -393,7 +410,6 @@ impl Downloader {
             // this helps seeking to the position and writing the chunk at that position
             file.lock().await.set_len(file_size).await?;
 
-            let mut start = 0;
             // Determine chunk size: default to per-thread slice, cap at 10 MB for memory,
             // or use full file if smaller than 1 MB (no threading benefit).
             let chunk_size = if file_size < _1MB {
@@ -404,11 +420,11 @@ impl Downloader {
             };
 
             // split chunks to download
-            while start < file_size {
-                let end = min(start + chunk_size, file_size);
-                self.chunks.lock().await.push(Chunk::new(start, end));
-                start = end + 1;
-            }
+            self.chunks.lock().await.extend(
+                split_ranges(file_size, chunk_size)
+                    .into_iter()
+                    .map(|(start, end)| Chunk::new(start, end)),
+            );
 
             let num_chunks = self.chunks.lock().await.len();
             println!("Created {} chunks for download", num_chunks);
@@ -539,6 +555,29 @@ mod tests {
         );
         let size = headers.extract_file_size().unwrap();
         assert_eq!(size, 12345u64);
+    }
+
+    #[test]
+    fn test_split_ranges_covers_every_byte_exactly_once() {
+        assert_eq!(split_ranges(10, 4), vec![(0, 3), (4, 7), (8, 9)]);
+        assert_eq!(split_ranges(8, 4), vec![(0, 3), (4, 7)]);
+        assert_eq!(split_ranges(5, 10), vec![(0, 4)]);
+        assert_eq!(split_ranges(1, 1), vec![(0, 0)]);
+        assert!(split_ranges(0, 4).is_empty());
+    }
+
+    #[test]
+    fn test_split_ranges_last_range_ends_at_last_byte() {
+        let ranges = split_ranges(25_000_000, 3_125_000);
+        assert_eq!(ranges.len(), 8);
+        assert_eq!(ranges.last(), Some(&(21_875_000, 24_999_999)));
+        let total: u64 = ranges.iter().map(|(s, e)| e - s + 1).sum();
+        assert_eq!(total, 25_000_000);
+    }
+
+    #[test]
+    fn test_split_ranges_zero_chunk_size_terminates() {
+        assert_eq!(split_ranges(3, 0), vec![(0, 0), (1, 1), (2, 2)]);
     }
 
     #[test]

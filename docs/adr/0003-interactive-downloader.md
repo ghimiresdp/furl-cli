@@ -266,8 +266,8 @@ Rules:
   never silently clobbered. This is a behaviour change from today and
   needs a release note.
 
-`arg_required_else_help(true)` stays. Bare `furl` still prints help,
-and only `furl -i` starts the wizard without a URL.
+Only `furl -i` starts the wizard without a URL. A bare `furl` shows the
+home screen described in Layer 5.
 
 ### Layer 5: Download history (furl-cli only)
 
@@ -276,14 +276,18 @@ saved:
 
 ```shell
 $ furl list
-ID      STATUS       PROGRESS         FILE                              UPDATED
-a3f9c2  running      2.31/3.80 GiB    ~/Downloads/ubuntu-26.04.iso      just now
-7c1e08  paused       1.02/2.00 GiB    /mnt/c/Users/me/data.tar.zst      just now
-91e4aa  interrupted  412/900 MiB      ~/.someAppData/cache/model.bin    2 h ago
-04bd17  completed    45.0 MiB         ~/Downloads/report.pdf            yesterday
+ID      PROGRESS          STATUS       SIZE        FILE                              UPDATED
+a3f9c2  ██████░░░░   61%  running      3.80 GiB    ~/Downloads/ubuntu-26.04.iso
+7c1e08  █████░░░░░   51%  paused       2.00 GiB    /mnt/c/Users/me/data.tar.zst
+91e4aa  ████░░░░░░   45%  interrupted  900 MiB     ~/.someAppData/cache/model.bin    2 h ago
+04bd17  ██████████  100%  completed    45.0 MiB    ~/Downloads/report.pdf            yesterday
 
 $ furl resume 91e4aa
 ```
+
+Rows use the same format as the home screen (see "Row format" below).
+`furl list` shows every record; the home screen shows only the ones
+that need attention.
 
 `furl resume <id>` re-runs the download with the record's URL and
 destination, and Layer 4's sidecar does the rest. IDs can be shortened
@@ -385,6 +389,124 @@ went.
 - `--no-history` and a `history = false` config option skip recording,
   for scripts and apps that call the `furl` binary.
 
+#### Bare `furl`: home screen
+
+A bare `furl` is the first thing many new users type, and it is where
+furl can stand apart from curl and wget, which answer with a terse usage
+line. Instead of clap's `arg_required_else_help`, `main` prints a **home
+screen**: a static snapshot, like `git status`. It prints once and
+exits. It is not a TUI, nothing updates, and there are no key controls.
+
+The screen has two states. Both start with the same one-line header and
+end with the same footer, so help is always one command away.
+
+**Nothing needs attention** (first run, or every download finished):
+the header, clap's short help with examples, and the footer.
+
+```shell
+$ furl
+ furl 0.11.0 · fast, resumable downloads
+
+Usage: furl [OPTIONS] [URL] [COMMAND]
+
+Commands:
+  config  view or manage furl's configuration
+  list    show downloads
+  resume  continue an interrupted download
+
+Options:
+  -o, --out <OUT>                output directory
+  -f, --filename <FILENAME>      output filename
+  -t, --threads <THREADS>        number of threads
+  -c, --chunksize <CHUNKSIZE>    maximum size of a download chunk
+  -u, --user <USER[:PASSWORD]>   HTTP Basic Authentication
+  -i, --interactive              guided download
+  -h, --help                     print help
+  -V, --version                  print version
+
+Examples:
+  furl https://example.com/file.iso
+  furl https://example.com/file.iso -o ~/Downloads
+  furl -i
+
+Run `furl --help` for full descriptions of every option.
+```
+
+**Downloads need attention** (running, paused, or interrupted): the
+header, those downloads, suggested next commands, and the footer.
+
+```shell
+$ furl
+ furl 0.11.0 · fast, resumable downloads
+
+ a3f9c2  ██████░░░░  61%  running      ubuntu-26.04.iso
+ 7c1e08  █████░░░░░  51%  paused       data.tar.zst
+ 91e4aa  ████░░░░░░  45%  interrupted  model.bin          2 h ago
+
+ furl resume 91e4aa    pick up where it stopped
+ furl list             all downloads, including completed
+ furl <URL>            start a new download
+
+Run `furl --help` for usage and options.
+```
+
+When more than five downloads need attention, the first five are shown,
+followed by `…and N more, run furl list`.
+
+Rules:
+
+- **The help is generated, never hand-written.** The short help comes
+  from clap's `print_help` (one-line summaries), so it cannot drift from
+  the real flags. `furl --help` keeps `print_long_help` (full
+  descriptions), so the footer points to something more detailed.
+- **Examples live in clap's `after_help`.** They are defined once and
+  appear both on the home screen and in `furl --help`.
+- **The download list replaces the help; it is not stacked above it.**
+  Stacking would push the downloads off the top of a normal terminal.
+  The footer covers help.
+- **Only downloads that need attention are listed.** Completed, failed,
+  and cancelled downloads stay in `furl list`. This keeps the screen
+  short and limits how much history is on display.
+- **New users never see an empty table.** With nothing to list, they
+  get the help and examples.
+- **Scripts are unaffected.** When stdout is not a terminal, a bare
+  `furl` prints the standard usage to stderr and exits with code 2. A
+  script that runs `furl $URL` with an empty `$URL` must fail, not
+  print a home screen and succeed.
+- **On a terminal the home screen exits with code 0.** It is a normal
+  command, not a usage error.
+- **It can be turned off.** `history = false` drops the download list
+  (the help state is always shown). `home = "help"` in the config
+  restores plain help for users who prefer it.
+
+#### Row format
+
+The home screen and `furl list` share one row format:
+
+```shell
+ a3f9c2  ██████░░░░  61%  running      ubuntu-26.04.iso
+ 7c1e08  █████░░░░░  51%  paused       data.tar.zst
+ 91e4aa  ████░░░░░░  45%  interrupted  model.bin          2 h ago
+```
+
+- **Bar, percentage, then one status word**, aligned as a column. The
+  word makes it clear the row is a saved state, not a live bar.
+- **Words, not emoji.** Emoji such as `⏸️` take one or two columns
+  depending on the terminal, which misaligns the file names. Some fonts
+  and Windows consoles also show them as boxes, and they read poorly in
+  bug reports, logs, and screen readers.
+- **Colour on the status word only**: running in cyan, paused in
+  yellow, interrupted in red. The word carries the meaning, so colour is
+  optional.
+- **Plain fallback.** With `NO_COLOR` set, or on a terminal without
+  Unicode, colour is dropped and the bar becomes `######----`. The
+  `console` crate that comes with `indicatif` detects both.
+- **Age only on rows that are not live**, such as `2 h ago` on an
+  interrupted row. Running and paused rows update every few seconds, so
+  an age would only add noise.
+- **Unknown size**: the bar and percentage are replaced by the bytes
+  downloaded so far, for example `412 MiB`.
+
 ---
 
 ## Consequences
@@ -402,6 +524,8 @@ went.
 - Paused and interrupted downloads can always be found again with
   `furl list` and picked up with `furl resume`, wherever they were
   saved.
+- A bare `furl` gives new users help and examples, and regular users the
+  state of their downloads, without breaking scripts.
 - Every layer is additive: `download()` and the existing three
   reporter methods keep working.
 
@@ -420,6 +544,9 @@ went.
   stripping, and `--no-history`.
 - History is per OS user and per environment (WSL and Windows do not
   share it).
+- A bare `furl` on a terminal now depends on saved state and exits with
+  code 0 instead of clap's 2. Scripts (non-terminal stdout) keep the
+  old behaviour.
 
 ---
 
@@ -499,6 +626,24 @@ program that manages several downloads, either a full-screen TUI
 information with today's one-download-per-run model, and a future TUI
 can read the same records.
 
+### G: What a bare `furl` shows
+
+- **Plain help only** (clap's default). Predictable and familiar, but
+  it is what curl and wget already do, and it leaves regular users
+  without a quick view of paused and interrupted downloads.
+  **Rejected.**
+- **Always a dashboard.** Quick for regular users, but first-time users
+  see an empty table, URLs and paths are shown on every bare run, and it
+  duplicates `furl list`. **Rejected.**
+- **A hand-written getting-started guide when nothing needs attention.**
+  Shorter than clap's help, but it drifts from the real flags as they
+  change. **Rejected** in favour of clap's generated short help plus
+  `after_help` examples.
+- **A live, auto-refreshing list.** Belongs with the full-screen TUI
+  (Alternative A). If wanted, it can come later as an opt-in
+  `furl list --watch`, reusing the history records and the Layer 3
+  terminal handling. **Deferred.**
+
 ---
 
 ## Suggested delivery order
@@ -513,10 +658,14 @@ can read the same records.
 5. **Layer 4 + `-i` wizard**: resume sidecar and the full pre-flight.
 6. **Layer 5**: download history, `furl list`, and `furl resume`. Needs
    Layer 4 for anything to be resumable.
+7. **Home screen**: bare `furl` behaviour and the shared row format.
+   Needs Layer 5 for the download list; the help state alone could ship
+   earlier.
 
 Steps 1–5 can be tested against the existing in-process HTTP server in
 `crates/furl-core/tests/` (pause/resume, cancel with and without
-`keep_partial`, retry on an injected 5xx, sidecar round-trip). Step 6
-is tested in `furl-cli` against a temporary history folder (status
-derivation from stale heartbeats, missing files, duplicate
-destinations, credential stripping).
+`keep_partial`, retry on an injected 5xx, sidecar round-trip). Steps 6
+and 7 are tested in `furl-cli` against a temporary history folder
+(status derivation from stale heartbeats, missing files, duplicate
+destinations, credential stripping, which home-screen state is chosen,
+and the non-terminal exit code).

@@ -24,6 +24,9 @@ use super::config::DownloadConfig;
 
 const _1MB: u64 = 1024 * 1024;
 const _10MB: u64 = 10 * 1024 * 1024;
+/// How much downloaded data a chunk holds in memory before writing it to the
+/// file.
+const WRITE_BUFFER_SIZE: u64 = _1MB;
 
 pub trait ProgressReporter: Send + Sync {
     /// Called once before a chunk starts downloading. `total_bytes` is `0`
@@ -181,6 +184,21 @@ pub fn extract_filename_from_url(url: &str) -> Option<String> {
     None
 }
 
+/// Writes `data` into the shared `file` starting at byte `offset`.
+async fn write_at(
+    file: &Mutex<File>,
+    offset: u64,
+    data: &[u8],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let mut f = file.lock().await;
+    f.seek(SeekFrom::Start(offset)).await?;
+    f.write_all(data).await?;
+    Ok(())
+}
+
 /// Splits `file_size` bytes into inclusive `(start, end)` byte ranges of at
 /// most `chunk_size` bytes each, as used by the HTTP `Range` header. The
 /// last range ends at `file_size - 1`, the last byte of the file.
@@ -301,12 +319,24 @@ impl Downloader {
         let response = check_status(builder.send().await?)?;
         let mut stream = response.bytes_stream();
         let mut downloaded = 0u64;
-        let mut chunk_data = Vec::new();
+        // a whole-file (unranged) download starts at the beginning
+        let start = range.map_or(0, |(start, _)| start);
+        // data received but not yet written; written out once it reaches
+        // WRITE_BUFFER_SIZE, so memory stays bounded however large the chunk
+        let mut pending = Vec::new();
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
-            chunk_data.extend_from_slice(&chunk);
+            pending.extend_from_slice(&chunk);
             downloaded += chunk.len() as u64;
+
+            if pending.len() as u64 >= WRITE_BUFFER_SIZE {
+                if let Some(file) = &file {
+                    let offset = start + downloaded - pending.len() as u64;
+                    write_at(file, offset, &pending).await?;
+                }
+                pending.clear();
+            }
 
             reporter.on_progress(chunk_index.unwrap_or(0), downloaded);
 
@@ -319,16 +349,12 @@ impl Downloader {
             }
         }
 
-        // Write to file at correct position; a whole-file (unranged)
-        // download starts at the beginning
-        if let Some(file) = file {
-            let start = range.map_or(0, |(start, _)| start);
-            let mut f = file.lock().await;
-            f.seek(SeekFrom::Start(start)).await?;
-            f.write_all(&chunk_data).await?;
+        if let Some(file) = &file {
+            let offset = start + downloaded - pending.len() as u64;
+            write_at(file, offset, &pending).await?;
             // tokio's File writes in the background; flush so the data is on
             // disk before `download` returns
-            f.flush().await?;
+            file.lock().await.flush().await?;
         }
 
         reporter.on_finish(chunk_index.unwrap_or(0));
@@ -418,8 +444,10 @@ impl Downloader {
             // this helps seeking to the position and writing the chunk at that position
             file.lock().await.set_len(file_size).await?;
 
-            // Determine chunk size: default to per-thread slice, cap at 10 MB for memory,
-            // or use full file if smaller than 1 MB (no threading benefit).
+            // Determine chunk size: default to per-thread slice, capped at
+            // `max_chunk_size` so large files are split into more, retryable
+            // requests, or use full file if smaller than 1 MB (no threading
+            // benefit).
             let chunk_size = if file_size < _1MB {
                 println!("ℹ️ The file is smaller than 1 MB, so skipping threads.");
                 file_size

@@ -212,6 +212,16 @@ impl Downloader {
         username: U,
         password: Option<P>,
     ) -> Self {
+        // credentials given here replace any embedded in the url, like curl's
+        // `-u`; otherwise reqwest would send both as two `Authorization`
+        // headers
+        if let Ok(mut url) = Url::parse(&self.url)
+            && (!url.username().is_empty() || url.password().is_some())
+        {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            self.url = url.to_string();
+        }
         self.auth = Some(Arc::new(BasicAuth {
             username: username.into(),
             password: password.map(Into::into),
@@ -337,10 +347,25 @@ impl Downloader {
             println!("Unable to determine the file size. skipping threads");
         }
 
-        let file = Arc::new(Mutex::new(
-            File::create(self.filename.as_ref().unwrap()).await?,
-        ));
+        let file_path = self.filename.clone().unwrap();
+        let file = Arc::new(Mutex::new(File::create(&file_path).await?));
 
+        // don't leave a truncated or zero-filled file behind when a request
+        // fails partway, e.g. a chunk answered with 401 or 5xx
+        if let Err(err) = self.fetch_into(file, threads).await {
+            let _ = tokio::fs::remove_file(&file_path).await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Downloads the body into `file`: in parallel chunks when the size is
+    /// known, as a single stream otherwise.
+    async fn fetch_into(
+        &mut self,
+        file: Arc<Mutex<File>>,
+        threads: u64,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // handle chunks with threads
         if let Some(file_size) = self.file_size {
             // allocate file's size if size is known

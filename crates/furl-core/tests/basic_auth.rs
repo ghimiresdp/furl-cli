@@ -27,6 +27,16 @@ struct Stats {
 /// multi-chunk mode); without, it always sends the whole body with `200`,
 /// like servers that don't support ranges.
 async fn spawn_server(body: Vec<u8>, ranges: bool) -> (String, Arc<Stats>) {
+    spawn_server_with_limit(body, ranges, usize::MAX).await
+}
+
+/// Like [`spawn_server`], but answers `401` to every request after the first
+/// `allowed` authorized ones, to simulate credentials failing mid-download.
+async fn spawn_server_with_limit(
+    body: Vec<u8>,
+    ranges: bool,
+    allowed: usize,
+) -> (String, Arc<Stats>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let body = Arc::new(body);
@@ -48,7 +58,9 @@ async fn spawn_server(body: Vec<u8>, ranges: bool) -> (String, Arc<Stats>) {
                     })
                 };
 
-                if header("authorization").as_deref() != Some(EXPECTED_AUTH) {
+                let authorized = header("authorization").as_deref() == Some(EXPECTED_AUTH)
+                    && stats.authorized.load(Ordering::SeqCst) < allowed;
+                if !authorized {
                     stats.rejected.fetch_add(1, Ordering::SeqCst);
                     let response = "HTTP/1.1 401 Unauthorized\r\n\
                         WWW-Authenticate: Basic realm=\"test\"\r\n\
@@ -216,5 +228,38 @@ async fn missing_credentials_fail_with_401() {
 
     let err = result.unwrap_err().to_string();
     assert!(err.contains("401"), "unexpected error: {err}");
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn explicit_credentials_replace_credentials_in_url() {
+    let body = test_body(2 * 1024 * 1024);
+    let (base, stats) = spawn_server(body.clone(), true).await;
+    // wrong credentials in the url must not be sent alongside the right ones
+    let url = base.replace("http://", "http://bob:wrong@");
+
+    let downloader =
+        Downloader::new(format!("{url}/file.bin")).with_basic_auth(USERNAME, Some(PASSWORD));
+    let (result, path) = download(downloader).await;
+
+    result.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), body);
+    assert_eq!(stats.rejected.load(Ordering::SeqCst), 0);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn failure_partway_removes_the_partial_file() {
+    // the probe and two chunks succeed, then every request gets 401
+    let (base, stats) = spawn_server_with_limit(test_body(3 * 1024 * 1024), true, 3).await;
+
+    let downloader =
+        Downloader::new(format!("{base}/file.bin")).with_basic_auth(USERNAME, Some(PASSWORD));
+    let (result, path) = download(downloader).await;
+
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("401"), "unexpected error: {err}");
+    assert!(stats.authorized.load(Ordering::SeqCst) > 1);
+    assert!(!path.exists(), "partial file was left behind");
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

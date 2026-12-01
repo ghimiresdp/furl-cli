@@ -60,12 +60,20 @@ async fn main() {
         let mut downloader = Downloader::new(&url)
             .with_config(config)
             .with_reporter(GraphicalProgressReporter::new());
+        // warn for `-u` and for credentials embedded in the url alike; parsing
+        // also makes the scheme check case-insensitive (`HTTP://`)
+        let parsed_url = reqwest::Url::parse(&url).ok();
+        let url_has_credentials = parsed_url
+            .as_ref()
+            .is_some_and(|u| !u.username().is_empty() || u.password().is_some());
+        if parsed_url.as_ref().is_some_and(|u| u.scheme() == "http")
+            && (args.download.user.is_some() || url_has_credentials)
+        {
+            eprintln!(
+                "Warning: sending credentials over plain HTTP; they can be read by anyone on the network"
+            );
+        }
         if let Some(auth) = args.download.user {
-            if url.starts_with("http://") {
-                eprintln!(
-                    "Warning: sending credentials over plain HTTP; they can be read by anyone on the network"
-                );
-            }
             let password = match auth.password {
                 Some(password) => password,
                 None => rpassword::prompt_password(format!("Password for '{}': ", auth.username))

@@ -68,9 +68,11 @@ touch the engine; Layer 5 (download history) lives entirely in
 ```
 
 Terminal libraries (`dialoguer`, `crossterm`) are dependencies of
-`furl-cli` only. `furl-core` gains no new dependencies; control state
-uses `tokio::sync` primitives it already depends on. This keeps
-ADR-0001's promise of a lean core.
+`furl-cli` only. `furl-core` gains no new dependencies, which keeps
+ADR-0001's promise of a lean core. Some `tokio` features must be declared
+where they are used: `sync` and `time` in `furl-core` (today they are on
+only because `reqwest` enables them), and `signal` and `time` in
+`furl-cli`.
 
 ### Layer 1: Split probing from fetching (furl-core)
 
@@ -79,8 +81,9 @@ ADR-0001's promise of a lean core.
 ```rust
 /// What the server told us, before anything is written to disk.
 pub struct RemoteFile {
-    pub url: String,                  // final url after redirects
-    pub suggested_name: Option<String>, // Content-Disposition, then url path
+    pub url: String,                  // as requested, not the redirect target
+    pub suggested_name: Option<String>, // Content-Disposition, then url path;
+                                        // already a safe, bare file name
     pub size: Option<u64>,
     pub accepts_ranges: bool,         // 206 + Content-Range on the probe
     pub content_type: Option<String>,
@@ -112,8 +115,40 @@ All `println!` calls leave the engine. The information moves into
 `RemoteFile`, the `Summary` return value, and reporter events. The CLI
 decides what to print.
 
-`Error` above is shorthand for the engine's existing
-`Box<dyn std::error::Error + Send + Sync>`.
+**Every request goes to the original URL**, as today, and follows its
+redirects again. The redirect target is never requested directly or
+saved, for two reasons:
+
+- Basic Authentication credentials would be sent to whatever host the
+  redirect points to.
+- Redirect targets are often signed links that expire. A GitHub release
+  asset, for example, redirects to a link that is valid for about an
+  hour, so a later retry or resume would fail.
+
+**Errors get a type.** Today they are plain strings, so the CLI cannot
+tell a `401` (ask for a password) from a dropped connection (offer to
+resume). `Error` above stays `Box<dyn std::error::Error + Send + Sync>`,
+so signatures do not change, but the engine boxes a public type that
+callers can get back with `downcast_ref`:
+
+```rust
+#[non_exhaustive]
+pub enum DownloadError {
+    Status { code: u16, url: String }, // 4xx/5xx
+    Network(String),                   // connection failed, dropped, timed out
+    BadRange,                          // not the byte range that was requested
+    FileChanged,                       // the server's file has changed
+    Exists(PathBuf),                   // ExistingFile::Fail
+    Cancelled,
+    Io(std::io::Error),
+}
+```
+
+**Later layers must not break the API.** `RemoteFile`, `DownloadPlan`,
+and `Summary` are `#[non_exhaustive]`, and `DownloadPlan::new(dest)`
+fills in defaults, so Layer 4 can add `resume` without a breaking
+release. `fetch` takes a `DownloadControl` from the start, although it
+does nothing before Layer 3.
 
 ### Layer 2: Aggregate progress and richer events
 
@@ -127,12 +162,26 @@ pub trait ProgressReporter: Send + Sync {
     fn on_finish(&self, chunk_index: usize);
 
     // new, all defaulted
-    fn on_plan(&self, _remote: &RemoteFile, _chunks: usize, _workers: usize) {}
+    fn on_plan(&self, _remote: &RemoteFile, _layout: &ChunkLayout) {}
     fn on_retry(&self, _chunk_index: usize, _attempt: u32, _err: &str) {}
-    fn on_state(&self, _state: DownloadState) {} // Running/Paused/Cancelling/Done
-    fn on_chunk_written(&self, _chunk_index: usize) {} // data flushed to disk (Layer 4)
+    // Running/Paused/Cancelling/Done/Failed
+    fn on_state(&self, _state: DownloadState) {}
+}
+
+#[non_exhaustive]
+pub struct ChunkLayout {
+    pub chunks: usize,
+    pub chunk_size: u64,
+    pub workers: usize,
+    pub resumed: u64,     // bytes already in the file (Layer 4)
 }
 ```
+
+`on_plan` fires once, before the file is created.
+
+`on_finish` already fires only after the chunk has been written and
+flushed. That becomes a documented guarantee, so resume (Layer 4) needs
+no extra hook to know what is in the file.
 
 The dashboard is a new reporter in `furl-cli`. The simpler
 `GraphicalProgressReporter` in `furl-core` (behind the `progress`
@@ -160,7 +209,12 @@ The CLI's reporter becomes a dashboard rather than a stack of bars:
   chunk indices, not worker ids, so the reporter keeps a pool of lanes:
   `on_start` takes a free lane for the chunk and `on_finish` releases
   it. At most `threads` chunks run at once, so the pool never runs out
-  and the engine does not need to change.
+  and the engine does not need to change. A retried chunk keeps its lane:
+  the engine calls `on_retry`, not `on_start` again.
+- The total bar starts at `resumed`, so a resumed download continues
+  where it stopped instead of at 0%.
+- When the size is unknown, `on_start` reports a total of `0`. The
+  dashboard then shows a spinner, the bytes received, and the speed.
 - On a terminal narrower than ~80 columns, or with `--compact`, only
   the total bar is shown.
 - When stderr is not a TTY, the output is plain line logging (no
@@ -214,20 +268,35 @@ How the engine honours each action:
 - A failed chunk is retried up to N times with exponential backoff, and
   `on_retry` fires on each attempt.
 - The download fails only after the last retry, replacing today's abort
-  on the first error.
+  on the first error. The other workers are then stopped.
+- Network errors, 5xx, `408`, and `429` are retried, and `Retry-After` is
+  respected. Other 4xx responses are not.
+- **A stalled connection counts as a failure.** Without a read timeout,
+  a server that stops sending keeps a worker waiting forever and no retry
+  ever starts. The engine limits each read to 30 seconds with
+  `tokio::time::timeout`; time spent paused does not count.
+- **A chunk's last write and its flush must happen under one file lock.**
+  `tokio`'s `File` writes in the background and reports a failed write to
+  whoever uses the file next. Today the lock is released in between, so
+  chunk A's failed write can be reported to chunk B while A's own flush
+  succeeds. That is harmless while any error fails the whole download,
+  but with retries or resume, A would count as complete with its data
+  missing. The simplest fix is to flush inside `write_at`.
 
 #### What a failure leaves behind
 
 Today `fetch_into` deletes the file on any error, so that an error page
-(for example a `401` body) is never saved as the download. That stays
-true for errors that mean the response is not the file, and changes for
-errors that are worth retrying later:
+(for example a `401` body) is never saved as the download. An error page
+still never reaches the file, because error responses, and responses
+without the requested range, are rejected before anything is written.
+What happens to the file depends on what is in it:
 
-- **4xx responses** (`401`, `403`, `404`, …): the file and resume state
-  are deleted, as today.
-- **Network errors and 5xx** that outlast the retries: the partial file
-  and resume state are kept, so the download can be resumed once the
-  server or network recovers.
+- **No chunk has finished**: the file and its resume state are deleted,
+  as today.
+- **At least one chunk has finished**, now or in an earlier run: the
+  partial file and resume state are kept, whatever the error was. A
+  mistyped password on `furl resume` or an expired link must not destroy
+  hours of progress.
 
 The CLI reads keys with `crossterm::event::EventStream` in a
 `tokio::select!` alongside the download future. Keys are enabled only
@@ -274,8 +343,8 @@ pub struct ResumeState {
 
 - `DownloadPlan::resume` carries it. The engine skips the completed
   chunks and downloads the rest.
-- `on_chunk_written(index)` fires after each chunk's `write_all` +
-  `flush`, so the caller knows exactly what is safely on disk.
+- The file is opened without truncating it.
+- `on_finish(index)` tells the caller which chunks are in the file.
 - **The saved `chunk_size` is reused, never recomputed.** Chunk size
   depends on the thread count
   (`min(file_size / threads, max_chunk_size)`), so resuming with a
@@ -289,7 +358,7 @@ pub struct ResumeState {
 state as TOML, using the `toml_edit`/`serde` the CLI already has:
 
 ```toml
-url = "https://…"
+url = "https://…"                # original url, credentials removed
 size = 4080218112
 chunk_size = 10485760
 etag = "\"5f3a…\""
@@ -297,9 +366,15 @@ last_modified = "Tue, 10 Nov 2026 …"
 completed = [0, 1, 2, 5, 6, 9]   # chunk indices fully written
 ```
 
-- The CLI rewrites the sidecar on each `on_chunk_written` (temp file +
-  rename, as in Layer 5).
-- The sidecar is deleted on success.
+- **The first sidecar is written in `on_plan`, before the file exists.**
+  The engine creates the file at its full size, so after a crash a
+  partial file without a sidecar would look like a finished download.
+- The CLI rewrites the sidecar on each `on_finish` (temp file + rename,
+  as in Layer 5).
+- The sidecar is deleted on success, and together with the partial file.
+- `user:pass@` is removed from the URL, as in the history (Layer 5). A
+  URL can still hold a token in its query string, so on Unix the sidecar
+  is readable only by its owner (`0600`).
 
 **Checking that the server's file has not changed:**
 
@@ -309,12 +384,20 @@ completed = [0, 1, 2, 5, 6, 9]   # chunk indices fully written
 - `If-Range` is **not** sent on the probe. The probe asks for
   `bytes=0-0`, and with a changed file the server would answer `200`
   and start sending the whole file.
-- Each chunk request carries `If-Range: <etag or last_modified>` as a
-  guard. If the file changes mid-download, the server answers `200`
-  instead of `206`. The engine treats that as "file changed", aborts,
-  and restarts from scratch.
-- Resume needs `accepts_ranges`. Without range support, "resume"
-  quietly falls back to "overwrite".
+- Each chunk request carries `If-Range: <etag>` as a guard, but **only
+  with a strong ETag**. Weak ones (`W/"…"`) are not allowed in `If-Range`
+  (RFC 9110, section 13.1.5): a server may answer `200` every time, which
+  would look like a changed file on every attempt.
+- The total size in each chunk response, and its ETag and Last-Modified
+  if it has them, are compared with the probe. This also covers servers
+  without a strong ETag.
+- Only `206` is accepted for a chunk, or `200` when that chunk is the
+  whole file. If the file changed, the engine stops with `FileChanged` and
+  the CLI starts over **once**. If it changes again, the download fails
+  instead of looping.
+- Resume needs `accepts_ranges` and a sidecar. Without either, the file
+  is handled like any other existing file (see `--on-existing` below).
+  "Resume" never turns into "overwrite" on its own.
 
 ### Interactive pre-flight (CLI)
 
@@ -346,11 +429,19 @@ Rules:
 - A flag passed explicitly (for example `-t 16`) skips its prompt.
 - The probe runs once and its result is shown *before* anything is
   written.
+- A file is offered as "partial" when it has a sidecar. Its progress
+  comes from there, because the file itself already has its full size.
+- `~` is expanded in the directory prompt and in `download_dir`, where no
+  shell does it.
 - If basic auth is needed, a 401 on the probe offers a username prompt
   plus the existing `rpassword` prompt, instead of failing.
 - Without `-i`, nothing prompts, except the existing-file conflict on a
-  TTY. In non-TTY contexts the conflict follows `--on-existing
-  {resume,rename,overwrite,fail}`, which defaults to `fail` so files are
+  terminal: stdin **and** stderr are TTYs and `--no-input` is not set, the
+  same rule as for the keys in Layer 3.
+- Otherwise the conflict follows `--on-existing
+  {resume,rename,overwrite,fail}`. The default is `resume` when the file
+  has a sidecar for the same URL, so a script can simply be run again
+  after an interruption, and `fail` in every other case, so files are
   never silently clobbered. This is a behaviour change from today and
   needs a release note.
 
@@ -649,8 +740,9 @@ The home screen and `furl list` share one row format:
 - Terminal raw mode is fiddly across platforms (Windows console, tmux,
   and so on) and needs manual testing on each target in `release.yml`.
 - Pausing holds open connections, and about 1 MB of memory per worker.
-- The default for existing files moves from "overwrite" to "fail" when
-  not on a TTY. This is a visible behaviour change.
+- The default for existing files moves from "overwrite" to "fail" (or
+  "resume" for a partial file) when not on a TTY. This is a visible
+  behaviour change.
 - The history folder records URLs and paths, which some users will
   consider sensitive. Mitigated by owner-only permissions, credential
   stripping, and `--no-history`.
@@ -783,9 +875,12 @@ can read the same records.
 
 Steps 1–5 can be tested against the existing in-process HTTP server in
 `crates/furl-core/tests/` (pause/resume, cancel with and without
-`keep_partial`, retry on an injected 5xx, 4xx vs 5xx cleanup, skipping
-completed chunks from a `ResumeState`, resuming with a different thread
-count, and aborting when a chunk request with `If-Range` gets `200`).
+`keep_partial`, retry on an injected 5xx, `429`, or stalled connection,
+what is kept when a chunk fails before and after the first finished
+chunk, skipping completed chunks from a `ResumeState`, resuming with a
+different thread count, weak ETags, a file that changes once and one that
+changes every time, and credentials that never follow a redirect to
+another host).
 The sidecar round-trip and steps 6 and 7 are tested in `furl-cli`
 against a temporary folder (status derivation from stale heartbeats, a
 paused download staying `paused`, missing files, duplicate

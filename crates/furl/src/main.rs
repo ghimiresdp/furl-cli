@@ -11,11 +11,8 @@
 
 use clap::Parser;
 use furl_cli::config::{self, load_config};
-use furl_cli::{FurlCliArgs, FurlCommand};
-use furl_core::{
-    DownloadConfig, DownloadControl, DownloadPlan, Downloader, ExistingFile,
-    GraphicalProgressReporter, Summary,
-};
+use furl_cli::{Dashboard, FurlCliArgs, FurlCommand};
+use furl_core::{DownloadConfig, DownloadControl, DownloadPlan, Downloader, ExistingFile, Summary};
 use indicatif::HumanBytes;
 use regex::Regex;
 use std::process::exit;
@@ -59,7 +56,8 @@ async fn main() {
     // TODO: add extensive url pattern matcher
     let re = Regex::new(r"https?://[^\s/$.?#].[^\s]*").unwrap();
     if re.captures(&url).is_some() {
-        let mut downloader = Downloader::new(&url).with_reporter(GraphicalProgressReporter::new());
+        let dashboard = Dashboard::new(args.download.compact);
+        let mut downloader = Downloader::new(&url).with_reporter(dashboard.clone());
         // warn for `-u` and for credentials embedded in the url alike; parsing
         // also makes the scheme check case-insensitive (`HTTP://`)
         let parsed_url = reqwest::Url::parse(&url).ok();
@@ -85,6 +83,7 @@ async fn main() {
             downloader = downloader.with_basic_auth(auth.username, Some(password));
         }
         let result = download(&mut downloader, &config, filename).await;
+        dashboard.close();
         match result {
             Ok(summary) => println!(
                 "Download completed! Total size: {}",

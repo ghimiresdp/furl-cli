@@ -23,7 +23,8 @@ the simplicity of cURL and the robustness of wget.
   automatically shrinks the maximum length of chunk to 10MB for better resource
   utilization.
 - **Modern Async**: Built on top of `tokio` and `reqwest` for maximum efficiency.
-- **Visual Progress**: Beautiful, real-time progress bars using `indicatif`.
+- **Visual Progress**: One bar for the whole file with speed and time left, plus
+  a bar for each worker, that fit any terminal however large the file is.
 - **Rust Powered**: Memory-safe and "fearless" concurrency.
 
 ## Installation
@@ -146,6 +147,17 @@ Credentials are sent with every chunk request and are never saved to the
 config file. `furl` warns when they would be sent over plain `http://`, and a
 wrong or missing password fails with the server's `401 Unauthorized` instead
 of saving the error page as the file.
+
+#### Progress display
+
+In a terminal, `furl` shows one bar for the whole file and one for each worker.
+`--compact` shows only the bar for the whole file, which is also what terminals
+narrower than 80 columns get. When stderr is not a terminal, such as in a CI
+job, `furl` logs a line for every 10% instead.
+
+```bash
+furl https://example.com/file.zip --compact
+```
 
 #### Configuration
 

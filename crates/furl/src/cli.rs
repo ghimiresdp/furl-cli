@@ -61,6 +61,10 @@ pub struct DownloadArgs {
     #[arg(short, long, value_parser = parse_size)]
     pub chunksize: Option<u64>,
 
+    /// Only show the progress of the whole file, not of each worker
+    #[arg(long)]
+    pub compact: bool,
+
     /// Credentials for HTTP Basic Authentication, as USER[:PASSWORD]. If the
     /// password is omitted, you will be prompted for it, which keeps it out
     /// of your shell history

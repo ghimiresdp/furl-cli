@@ -69,4 +69,5 @@ pub use core::plan::{
     ChunkLayout, DownloadControl, DownloadPlan, ExistingFile, RemoteFile, Summary,
 };
 
+#[cfg(feature = "progress")]
 pub use features::*;

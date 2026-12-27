@@ -20,7 +20,7 @@
 //! ### `cargo.toml`
 //! ```toml
 //! [dependencies]
-//! furl-core = { version = "0.10.0" }
+//! furl-core = { version = "0.11.0" }
 //!
 //! # example async library for async operations
 //! tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }

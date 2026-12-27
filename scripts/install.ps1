@@ -1,6 +1,6 @@
 # Installer for furl (https://github.com/ghimiresdp/furl-cli).
 #
-#   powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/ghimiresdp/furl-cli/main/scripts/install.ps1 | iex"
+#   powershell -ExecutionPolicy ByPass -c "irm https://github.com/ghimiresdp/furl-cli/releases/latest/download/install.ps1 | iex"
 #
 # Env vars:
 #   $env:FURL_VERSION      Install a specific tag (e.g. "v0.9.1") instead of latest.

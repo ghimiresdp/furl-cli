@@ -40,13 +40,13 @@ and puts it on your `PATH`. No Rust toolchain required.
 Linux / macOS:
 
 ```shell
-curl -LsSf https://raw.githubusercontent.com/ghimiresdp/furl-cli/main/scripts/install.sh | sh
+curl -LsSf https://github.com/ghimiresdp/furl-cli/releases/latest/download/install.sh | sh
 ```
 
 Windows (PowerShell):
 
 ```powershell
-powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/ghimiresdp/furl-cli/main/scripts/install.ps1 | iex"
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/ghimiresdp/furl-cli/releases/latest/download/install.ps1 | iex"
 ```
 
 ### Windows (Recommended: WinGet)

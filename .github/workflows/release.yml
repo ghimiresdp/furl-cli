@@ -94,11 +94,11 @@ jobs:
     strategy:
       matrix:
         include:
-          # Not ubuntu-latest: a newer Ubuntu can build a binary that does not
-          # start on older systems.
+          # musl links statically, so one binary runs on every distribution. With
+          # gnu, it would not start where glibc is older than on the runner.
           - platform: linux-x86_64
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
           # macos-latest is fine: Rust sets the oldest macOS the binary runs on,
           # and GitHub removes the runners for older versions every year.
           - platform: macos-x86_64
@@ -123,9 +123,25 @@ jobs:
           rustup toolchain install stable --profile minimal --target "$TARGET" --no-self-update
           rustup default stable
 
+      # The TLS library contains C code, which needs a compiler for musl.
+      - name: Install musl-tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools
+
       # No cache here: a release is built from its sources only.
       - name: Build
         run: cargo build --release --locked --bin furl --target "$TARGET"
+
+      - name: Check that the binary is static (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          headers="$(readelf --program-headers "target/$TARGET/release/furl")"
+          if [[ "$headers" == *INTERP* ]]; then
+            echo "::error::the binary is not static"
+            exit 1
+          fi
 
       # CI tests on Linux only, so download a real file on every system. macOS
       # runs the x86_64 binary with Rosetta.

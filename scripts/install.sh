@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installer for furl (https://github.com/ghimiresdp/furl-cli).
 #
-#   curl -LsSf https://raw.githubusercontent.com/ghimiresdp/furl-cli/main/scripts/install.sh | sh
+#   curl -LsSf https://github.com/ghimiresdp/furl-cli/releases/latest/download/install.sh | sh
 #
 # Env vars:
 #   FURL_VERSION      Install a specific tag (e.g. "v0.9.1") instead of latest.

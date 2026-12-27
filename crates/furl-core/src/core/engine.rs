@@ -13,11 +13,12 @@ use reqwest::{
 };
 
 // use tokio::stream;
-use futures_util::{StreamExt, future};
+use futures_util::StreamExt;
 use tokio::{
     fs::File,
     io::{AsyncSeekExt, AsyncWriteExt, SeekFrom},
     sync::Mutex,
+    task::JoinSet,
 };
 
 use super::config::DownloadConfig;
@@ -500,7 +501,7 @@ impl Downloader {
             println!("Created {} chunks for download", num_chunks);
 
             // Create tasks for concurrent downloading
-            let mut tasks = Vec::new();
+            let mut workers = JoinSet::new();
             let chunks_clone = Arc::clone(&self.chunks);
 
             // Use a fixed-size worker pool and an atomic index so we don't spawn one task per chunk.
@@ -520,7 +521,7 @@ impl Downloader {
                 let config = Arc::clone(&self.config);
                 let auth = self.auth.clone();
 
-                let task = tokio::spawn(async move {
+                workers.spawn(async move {
                     let mut worker_total: u64 = 0;
                     loop {
                         // fetch next chunk index
@@ -561,21 +562,23 @@ impl Downloader {
 
                     Ok::<u64, Box<dyn std::error::Error + Send + Sync>>(worker_total)
                 });
-
-                tasks.push(task);
             }
 
             // Wait for all downloads to complete
             println!("Starting concurrent downloads...");
-            let results = future::try_join_all(tasks)
-                .await
-                .map_err(|e| format!("Task join error: {}", e))?;
-
-            let total_downloaded: u64 = results
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .sum();
+            let mut total_downloaded: u64 = 0;
+            while let Some(result) = workers.join_next().await {
+                match result.unwrap_or_else(|e| Err(format!("Task join error: {e}").into())) {
+                    Ok(downloaded) => total_downloaded += downloaded,
+                    Err(err) => {
+                        // the download can't succeed anymore, so stop the
+                        // other workers, and wait until none of them uses the
+                        // file, which the caller deletes
+                        workers.shutdown().await;
+                        return Err(err);
+                    }
+                }
+            }
 
             println!("Download completed! Total bytes: {}", total_downloaded);
         } else {

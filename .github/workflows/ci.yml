@@ -5,6 +5,8 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
+  # The release workflow runs these checks on the tag before publishing.
+  workflow_call:
 env:
   CARGO_TERM_COLOR: always
 jobs:

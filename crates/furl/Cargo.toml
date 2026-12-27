@@ -1,7 +1,7 @@
 [package]
 name = "furl-cli"
 description = "A fast, multithreaded CLI downloader built in Rust."
-version = "0.10.0"
+version = "0.11.0"
 edition.workspace = true
 license.workspace = true
 publish = true
@@ -33,7 +33,7 @@ rpassword = "7.3.1"
 # version`, which can't see it in a `workspace = true` dependency or in an
 # inline table that spans several lines
 [dependencies.furl-core]
-version = "0.10.0"
+version = "0.11.0"
 path = "../furl-core"
 features = ["progress", "serde"]
 

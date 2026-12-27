@@ -368,7 +368,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "furl-cli"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "clap",
  "dirs",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "furl-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "futures-util",
  "indicatif",

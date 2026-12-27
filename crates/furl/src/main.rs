@@ -93,6 +93,6 @@ async fn main() {
         }
         return;
     }
-    println!("Invalid URL provided");
-    return;
+    eprintln!("Error: invalid URL '{url}'");
+    exit(1);
 }

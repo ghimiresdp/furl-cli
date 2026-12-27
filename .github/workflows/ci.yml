@@ -48,6 +48,10 @@ jobs:
       - name: Run clippy (deny warnings)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      # On its own, because an example enables `progress` for the workspace.
+      - name: Run clippy on furl-core without its optional features
+        run: cargo clippy -p furl-core --all-targets -- -D warnings
+
       - name: Run cargo test
         env:
           RUST_BACKTRACE: 1

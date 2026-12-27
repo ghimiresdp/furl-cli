@@ -29,6 +29,26 @@ const _10MB: u64 = 10 * 1024 * 1024;
 /// file.
 const WRITE_BUFFER_SIZE: u64 = _1MB;
 
+/// Formats a byte count for people, e.g. `363.99 MiB`, in the same units as the
+/// progress bars. They can't share code, since the bars are an optional
+/// feature.
+fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+
+    let mut size = bytes as f64;
+    let mut unit = 0;
+    while size >= 1024.0 && unit < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{size:.2} {}", UNITS[unit])
+    }
+}
+
 pub trait ProgressReporter: Send + Sync {
     /// Called once before a chunk starts downloading. `total_bytes` is `0`
     /// when the size is unknown (the server sent no `Content-Range`), in
@@ -449,7 +469,7 @@ impl Downloader {
 
         if let Ok(file_size) = self.headers.extract_file_size() {
             self.file_size = Some(file_size);
-            println!("file size: {}", file_size);
+            println!("file size: {}", format_size(file_size));
         } else {
             println!("Unable to determine the file size. skipping threads");
         }
@@ -580,7 +600,10 @@ impl Downloader {
                 }
             }
 
-            println!("Download completed! Total bytes: {}", total_downloaded);
+            println!(
+                "Download completed! Total size: {}",
+                format_size(total_downloaded)
+            );
         } else {
             // continue without threads when the file size is unknown
             // and just display ticks instead of progressbar since the size is unknown.
@@ -599,6 +622,17 @@ mod tests {
     use super::*;
     use reqwest::header::HeaderMap;
     use tokio::runtime::Runtime;
+
+    #[test]
+    fn test_format_size() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1024), "1.00 KiB");
+        assert_eq!(format_size(381_671_928), "363.99 MiB");
+        assert_eq!(format_size(5 * 1024 * _1MB), "5.00 GiB");
+        // stays in the largest unit
+        assert_eq!(format_size(2048 * 1024 * 1024 * _1MB), "2048.00 TiB");
+    }
 
     #[test]
     fn test_extract_filename_from_url() {

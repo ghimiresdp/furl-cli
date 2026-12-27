@@ -504,11 +504,12 @@ url = "https://releases.example.com/ubuntu-26.04-desktop-amd64.iso"
 dest = "/home/me/Downloads/ubuntu-26.04-desktop-amd64.iso"
 state = "running"     # running | paused | stopped | completed | failed | cancelled
 size = 4080218112     # omitted when unknown
+accepts_ranges = true # whether it can be resumed
 downloaded = 2480000000
 username = "alice"    # only when Basic Authentication was used; never a password
 pid = 48213
 started_at = 1764583331   # Unix seconds
-updated_at = 1764583420   # Unix seconds; heartbeat
+updated_at = 1764583420   # Unix seconds
 error = ""            # set when state = "failed"
 ```
 
@@ -521,12 +522,13 @@ few lines of arithmetic.
   downloads never write the same file.
 - Every write goes to a temp file that is then renamed over the record,
   so a crash never leaves a half-written record.
-- A running download rewrites its record about every 2 seconds. This
-  heartbeat also gives `furl list` live progress.
-- **The heartbeat runs on its own timer** (`tokio::time::interval`), not
-  on progress events. A paused download sends no progress events, so an
-  event-driven heartbeat would stop and the download would wrongly show
-  as `interrupted` after ~10 seconds.
+- A running download rewrites its record about every 2 seconds, which
+  gives `furl list` live progress.
+- **A running download holds a lock**, through `File::try_lock` from std
+  (Rust 1.89 or later), on a `.lock` file in the same folder. The file is
+  named after a hash of the destination's real path, so two `furl`
+  processes of one user cannot write to the same file, however they were
+  started. The lock is taken even with `--no-history`.
 - `furl list` reads the folder and sorts by `updated_at`. It never
   searches the filesystem, so it stays fast no matter where files went.
 - Uses `toml_edit` and `serde`, which `furl-cli` already depends on. No
@@ -541,20 +543,23 @@ The stored `state` is what the process last wrote. The status shown by
 `furl list` is worked out when the list is read, because a process
 cannot report its own crash:
 
-- **running / paused**: `state` is `running` or `paused`, and
-  `updated_at` is less than ~10 seconds old.
+- **running / paused**: `state` is `running` or `paused`, and the lock is
+  held.
 - **interrupted**: `state` is `stopped` (the user quit and kept the
-  partial file), or it is `running`/`paused` but the heartbeat is stale
+  partial file), or it is `running`/`paused` but nobody holds the lock
   (the process crashed or was killed). Resumable.
 - **completed**, **failed**, **cancelled**: shown as stored.
 - **missing**: a completed download whose file no longer exists.
 - **not resumable**: an interrupted download whose partial file or
   sidecar no longer exists, or whose server does not support ranges.
-- A **failed** download that kept its partial file (network error or
-  5xx, see Layer 3) can also be picked up with `furl resume`.
+- A **failed** download that kept its partial file (see Layer 3) can
+  also be picked up with `furl resume`.
 
-A stale heartbeat is used instead of checking whether `pid` is alive,
-because the OS reuses process IDs. `pid` is kept for display and
+The operating system releases the lock when a process ends, however it
+ends. The alternatives are less reliable: process IDs are reused, and a
+timestamp that has not changed for a while may just mean that the
+process is suspended (Ctrl+Z, a sleeping laptop). Resuming that download
+would put two processes on the same file. `pid` is kept for display and
 debugging only.
 
 #### Downloads in different locations
@@ -574,7 +579,8 @@ The record stores where the file went, so a download under `/home`,
   age (completed ones after ~30 days) or by `furl list --clear`.
 - **The same destination twice.** If an unfinished record already points
   to the same path, furl reuses it and resumes instead of creating a
-  duplicate. The full path identifies an active download.
+  duplicate. If that download is still running or paused, furl stops with
+  an error that names its ID. The same goes for `furl resume <id>`.
 - **WSL and Windows keep separate lists.** Linux `furl` in WSL uses
   `~/.local/share/furl`, Windows `furl.exe` uses `%LOCALAPPDATA%\furl`, and
   neither can use the other's paths. This is documented, not fixed.
@@ -590,8 +596,19 @@ went.
 - On Unix, the list folder is created readable only by its owner
   (`0700`). On Windows, the user-profile folder's default permissions
   already limit it to the user.
+- Tokens in a query string cannot be recognised reliably and are saved
+  with the URL. Documented.
 - `--no-history` and a `history = false` config option skip recording,
   for scripts and apps that call the `furl` binary.
+
+#### Configuration
+
+`history` and `home` (see below) are settings of the CLI, not of the
+engine. Today the config file is `furl-core`'s `DownloadConfig`, and
+`furl config <key> <value>` writes back only the three keys it knows, so
+it would delete these two. `furl-cli` gets its own config type that
+contains a `DownloadConfig` plus the CLI's keys. The file format does not
+change.
 
 #### Bare `furl`: home screen
 
@@ -736,7 +753,8 @@ The home screen and `furl list` share one row format:
 ### Negative / trade-offs
 
 - Two new CLI dependencies (`dialoguer`, `crossterm`), which increase
-  binary size and build time.
+  binary size and build time. `console` also becomes a direct dependency;
+  `indicatif` already brings it in.
 - Terminal raw mode is fiddly across platforms (Windows console, tmux,
   and so on) and needs manual testing on each target in `release.yml`.
 - Pausing holds open connections, and about 1 MB of memory per worker.
@@ -882,7 +900,7 @@ different thread count, weak ETags, a file that changes once and one that
 changes every time, and credentials that never follow a redirect to
 another host).
 The sidecar round-trip and steps 6 and 7 are tested in `furl-cli`
-against a temporary folder (status derivation from stale heartbeats, a
-paused download staying `paused`, missing files, duplicate
-destinations, credential stripping, which home-screen state is chosen,
-and the non-terminal exit code).
+against a temporary folder (status derivation with and without the lock,
+a second process for the same destination, missing files, credential
+stripping in records and sidecars, config keys surviving `furl config`,
+which home-screen state is chosen, and the non-terminal exit code).

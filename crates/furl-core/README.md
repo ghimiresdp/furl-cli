@@ -96,6 +96,17 @@ This section covers the main public types and methods you will use.
   - `with_basic_auth<U: Into<String>, P: Into<String>>(self, username: U, password: Option<P>) -> Self` — authenticates every request with HTTP Basic Authentication
   - `async fn download(&mut self, path: &str, filename: Option<String>, threads: Option<u8>) -> Result<(), Box<dyn std::error::Error + Send + Sync>>`
 
+  - `async fn probe(&self) -> Result<RemoteFile, Box<dyn std::error::Error + Send + Sync>>` — asks the server about the file without writing anything
+  - `async fn fetch(&mut self, remote: &RemoteFile, plan: DownloadPlan, control: DownloadControl) -> Result<Summary, Box<dyn std::error::Error + Send + Sync>>` — downloads a probed file; `download` is `probe` followed by `fetch`
+
+- `RemoteFile` — what the server said: name, size, range support, content type, ETag, and Last-Modified
+
+- `DownloadPlan` — where and how to download
+  - `DownloadPlan::new(dest)`, then set `threads`, `max_chunk_size`, or `on_existing`
+  - `on_existing` is `ExistingFile::Fail` by default; `download` uses `ExistingFile::Overwrite`
+
+- `DownloadError` — why a download failed; get it from the boxed error with `downcast_ref`
+
 - `DownloadConfig` — configuration for chunking
   - `DownloadConfig::new()` / `Default`
   - `set_max_chunk_size(self, size: u64) -> Self`
@@ -104,6 +115,7 @@ This section covers the main public types and methods you will use.
   - `fn on_start(&self, chunk_index: usize, total_bytes: u64)`
   - `fn on_progress(&self, chunk_index: usize, bytes_downloaded: u64)`
   - `fn on_finish(&self, chunk_index: usize)`
+  - `fn on_plan(&self, remote: &RemoteFile, layout: &ChunkLayout)` — optional; called once, before the file is created
 
 - Feature-provided type (enable `progress`)
   - `GraphicalProgressReporter` — an `indicatif`-backed implementation of `ProgressReporter`
@@ -116,6 +128,8 @@ Notes:
   without threads and without chunked progress (a simple spinner/ticker is used
   if you attach a reporter).
 - Files smaller than 1 MB are downloaded without spawning worker threads.
+- The library prints nothing. Use a `ProgressReporter`, `probe`, and the
+  `Summary` returned by `fetch` to tell users what is going on.
 - HTTP error responses (4xx/5xx, e.g. `401 Unauthorized`) make `download`
   return an error instead of saving the error body as the file.
 

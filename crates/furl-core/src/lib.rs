@@ -64,5 +64,9 @@ pub mod features;
 
 pub use core::config::DownloadConfig;
 pub use core::engine::{BasicAuth, Downloader, ProgressReporter};
+pub use core::error::DownloadError;
+pub use core::plan::{
+    ChunkLayout, DownloadControl, DownloadPlan, ExistingFile, RemoteFile, Summary,
+};
 
 pub use features::*;

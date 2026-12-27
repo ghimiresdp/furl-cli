@@ -11,11 +11,13 @@
 
 use clap::Parser;
 use furl_cli::config::{self, load_config};
-use furl_cli::{FurlCliArgs, FurlCommand};
-use furl_core::{Downloader, GraphicalProgressReporter};
+use furl_cli::{Dashboard, FurlCliArgs, FurlCommand};
+use furl_core::{DownloadConfig, DownloadControl, DownloadPlan, Downloader, ExistingFile, Summary};
+use indicatif::HumanBytes;
 use regex::Regex;
 use std::process::exit;
 
+use std::error::Error;
 use std::path::PathBuf;
 
 #[tokio::main]
@@ -54,12 +56,8 @@ async fn main() {
     // TODO: add extensive url pattern matcher
     let re = Regex::new(r"https?://[^\s/$.?#].[^\s]*").unwrap();
     if re.captures(&url).is_some() {
-        let out = config.download_dir.to_string_lossy().into_owned();
-        let threads = config.threads;
-
-        let mut downloader = Downloader::new(&url)
-            .with_config(config)
-            .with_reporter(GraphicalProgressReporter::new());
+        let dashboard = Dashboard::new(args.download.compact);
+        let mut downloader = Downloader::new(&url).with_reporter(dashboard.clone());
         // warn for `-u` and for credentials embedded in the url alike; parsing
         // also makes the scheme check case-insensitive (`HTTP://`)
         let parsed_url = reqwest::Url::parse(&url).ok();
@@ -84,8 +82,13 @@ async fn main() {
             };
             downloader = downloader.with_basic_auth(auth.username, Some(password));
         }
-        match downloader.download(&out, filename, Some(threads)).await {
-            Ok(()) => println!("Download Complete!"),
+        let result = download(&mut downloader, &config, filename).await;
+        dashboard.close();
+        match result {
+            Ok(summary) => println!(
+                "Download completed! Total size: {}",
+                HumanBytes(summary.bytes)
+            ),
             Err(err) => {
                 eprintln!("Error: {err}");
                 exit(1);
@@ -95,4 +98,29 @@ async fn main() {
     }
     eprintln!("Error: invalid URL '{url}'");
     exit(1);
+}
+
+/// Probes the server, tells the user what it found, and downloads the file.
+async fn download(
+    downloader: &mut Downloader,
+    config: &DownloadConfig,
+    filename: Option<String>,
+) -> Result<Summary, Box<dyn Error + Send + Sync>> {
+    let remote = downloader.probe().await?;
+    let filename = filename.unwrap_or_else(|| remote.file_name().to_owned());
+    println!("Downloading \"{filename}\"");
+    match remote.size {
+        Some(size) => println!("file size: {}", HumanBytes(size)),
+        None => println!("Unable to determine the file size. skipping threads"),
+    }
+
+    // not `join`, which would leave the directory for a name like `/x`
+    let dest = format!("{}/{filename}", config.download_dir.display());
+    let mut plan = DownloadPlan::new(dest);
+    plan.threads = config.threads;
+    plan.max_chunk_size = config.max_chunk_size;
+    plan.on_existing = ExistingFile::Overwrite;
+    downloader
+        .fetch(&remote, plan, DownloadControl::new())
+        .await
 }

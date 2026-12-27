@@ -24,6 +24,7 @@ futures-util = "0.3.32"
 regex = "1.12.3"
 reqwest = { version = "0.13.4", features = ["json", "stream"] }
 clap = { version = "4.6.1", features = ["derive"] }
+console = "0.16.6"
 indicatif = { version = "0.18.4" }
 dirs = "6.0.0"
 toml_edit = { version = "0.25.13", features = ["serde"] }
@@ -35,7 +36,11 @@ rpassword = "7.3.1"
 [dependencies.furl-core]
 version = "0.11.0"
 path = "../furl-core"
-features = ["progress", "serde"]
+features = ["serde"]
+
+[dev-dependencies]
+# the dashboard tests draw to a terminal in memory
+indicatif = { version = "0.18.4", features = ["in_memory"] }
 
 [package.metadata.workspaces]
 independent = true

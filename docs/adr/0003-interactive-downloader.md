@@ -81,7 +81,8 @@ only because `reqwest` enables them), and `signal` and `time` in
 ```rust
 /// What the server told us, before anything is written to disk.
 pub struct RemoteFile {
-    pub url: String,                  // as requested, not the redirect target
+    pub url: String,                  // as requested, not the redirect target;
+                                      // credentials removed
     pub suggested_name: Option<String>, // Content-Disposition, then url path;
                                         // already a safe, bare file name
     pub size: Option<u64>,
@@ -136,7 +137,7 @@ callers can get back with `downcast_ref`:
 pub enum DownloadError {
     Status { code: u16, url: String }, // 4xx/5xx
     Network(String),                   // connection failed, dropped, timed out
-    BadRange,                          // not the byte range that was requested
+    BadRange(String),                  // not the byte range that was requested
     FileChanged,                       // the server's file has changed
     Exists(PathBuf),                   // ExistingFile::Fail
     Cancelled,
@@ -177,7 +178,9 @@ pub struct ChunkLayout {
 }
 ```
 
-`on_plan` fires once, before the file is created.
+`on_plan` fires once, before the file is created. `on_retry` and
+`on_state` are added together with Layer 3, and `resumed` with Layer 4,
+because nothing would report them before that.
 
 `on_finish` already fires only after the chunk has been written and
 flushed. That becomes a documented guarantee, so resume (Layer 4) needs
@@ -195,10 +198,11 @@ The CLI's reporter becomes a dashboard rather than a stack of bars:
  ████████████████████████░░░░░░░░░░░░░░  2.31 / 3.80 GiB   60.8%
  48.2 MiB/s   ETA 0:31   workers 8/8   chunks 231/390   retries 1
 
- #1 ██████████████░░░  7.9/10.0 MiB   #5 ████░░░░░░░░░░░  2.6/10.0 MiB
- #2 ███████░░░░░░░░░░  4.1/10.0 MiB   #6 ███████████████  9.8/10.0 MiB
- #3 ████████████████░  9.2/10.0 MiB   #7 █░░░░░░░░░░░░░░  0.4/10.0 MiB
- #4 ██████████░░░░░░░  5.9/10.0 MiB   #8 ████████░░░░░░░  4.7/10.0 MiB
+ #1 ███████████████████████████████████████░░░░░░░░  7.9/10.0 MiB
+ #2 ████████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░  4.1/10.0 MiB
+ #3 ██████████████████████████████████████████░░░░░  9.2/10.0 MiB
+ …
+ #8 ██████████████████████░░░░░░░░░░░░░░░░░░░░░░░░░  4.7/10.0 MiB
 
  [p] pause  [c] cancel  [q] quit, keep partial  [?] help
 ```
@@ -211,6 +215,9 @@ The CLI's reporter becomes a dashboard rather than a stack of bars:
   it. At most `threads` chunks run at once, so the pool never runs out
   and the engine does not need to change. A retried chunk keeps its lane:
   the engine calls `on_retry`, not `on_start` again.
+- **Lanes never use more rows than the terminal has.** `-t` allows up to
+  255 workers, so only the first lanes that fit are shown. The total bar is
+  at the top and always counts every worker.
 - The total bar starts at `resumed`, so a resumed download continues
   where it stopped instead of at 0%.
 - When the size is unknown, `on_start` reports a total of `0`. The

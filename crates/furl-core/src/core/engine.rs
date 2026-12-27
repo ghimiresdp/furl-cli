@@ -85,6 +85,29 @@ fn check_status(response: Response) -> Result<Response, Box<dyn Error + Send + S
     Ok(response)
 }
 
+/// Checks that the server honored a `Range` request with `206 Partial
+/// Content`. Any other status means the body is not the requested range: a
+/// `200 OK` carries the whole file, which would be written at the chunk's
+/// offset and corrupt the download.
+///
+/// `200 OK` is fine when the range covers the whole file, since both bodies
+/// are then the same.
+fn check_range_status(
+    response: &Response,
+    (start, end): (u64, u64),
+    file_size: Option<u64>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let status = response.status();
+    let is_whole_file = start == 0 && file_size == Some(end + 1);
+    if status == StatusCode::PARTIAL_CONTENT || (status == StatusCode::OK && is_whole_file) {
+        return Ok(());
+    }
+    Err(Box::from(format!(
+        "server responded with {status} instead of the requested byte range for {}",
+        response.url()
+    )))
+}
+
 #[derive(Debug)]
 struct Chunk {
     start_byte: u64,
@@ -317,6 +340,9 @@ impl Downloader {
         };
         reporter.on_start(chunk_index.unwrap_or(0), total_bytes);
         let response = check_status(builder.send().await?)?;
+        if let Some(range) = range {
+            check_range_status(&response, range, self.file_size)?;
+        }
         let mut stream = response.bytes_stream();
         let mut downloaded = 0u64;
         // a whole-file (unranged) download starts at the beginning
@@ -347,6 +373,14 @@ impl Downloader {
                     chunks[idx].downloaded = downloaded;
                 }
             }
+        }
+
+        // too little data leaves a gap in the file, too much overwrites the
+        // next chunk
+        if range.is_some() && downloaded != total_bytes {
+            return Err(Box::from(format!(
+                "server sent {downloaded} bytes instead of the requested {total_bytes}"
+            )));
         }
 
         if let Some(file) = &file {
@@ -505,7 +539,7 @@ impl Downloader {
                         let downloader = Downloader {
                             url: url.clone(),
                             headers: HeaderMap::new(),
-                            file_size: None,
+                            file_size: Some(file_size),
                             filename: None,
                             chunks: Arc::clone(&chunks),
                             reporter: Arc::clone(&reporter_clone),

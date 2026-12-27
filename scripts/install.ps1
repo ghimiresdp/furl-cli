@@ -18,14 +18,19 @@ function Die($msg) { Write-Host "error: $msg" -ForegroundColor Red; exit 1 }
 $Arch = if ([Environment]::Is64BitOperatingSystem) { "x86_64" } else { Die "unsupported architecture (32-bit Windows is not supported)" }
 $Platform = "windows-$Arch"
 
-# Finds the newest release whose tag looks like a furl-cli binary release
-# (a bare "vX.Y.Z" tag, as opposed to this repo's separate, binary-less
-# "furl-cli@X.Y.Z" / "furl-core@X.Y.Z" version tags).
+# Returns the tag of the release GitHub marks as "Latest", which is never a
+# pre-release. This repo's separate "furl-cli@X.Y.Z" / "furl-core@X.Y.Z"
+# releases have no binaries, so only a "vX.Y.Z" tag will do.
 function Get-LatestTag {
-    $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases"
-    $match = $releases | Where-Object { $_.tag_name -match '^v[0-9]' } | Select-Object -First 1
-    if (-not $match) { Die "couldn't find a release to install; see https://github.com/$Repo/releases" }
-    return $match.tag_name
+    try {
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest"
+    } catch {
+        Die "couldn't look up the latest release: $_"
+    }
+    if ($release.tag_name -notmatch '^v[0-9]') {
+        Die "the latest release has no binaries; set `$env:FURL_VERSION to a tag from https://github.com/$Repo/releases"
+    }
+    return $release.tag_name
 }
 
 $Tag = if ($env:FURL_VERSION) { $env:FURL_VERSION } else {

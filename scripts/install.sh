@@ -42,17 +42,17 @@ detect_platform() {
     platform="${os}-${arch}"
 }
 
-# Finds the newest release whose tag looks like a furl-cli binary release
-# (a bare "vX.Y.Z" tag, as opposed to this repo's separate, binary-less
-# "furl-cli@X.Y.Z" / "furl-core@X.Y.Z" version tags).
+# Prints the tag of the release GitHub marks as "Latest", which is never a
+# pre-release. Its page redirects to the tag; unlike the GitHub API, this has no
+# hourly limit. This repo's separate "furl-cli@X.Y.Z" / "furl-core@X.Y.Z"
+# releases have no binaries, so only a "vX.Y.Z" tag will do.
 latest_tag() {
-    # Not `grep -m1`: that closes the pipe as soon as it matches, which
-    # makes curl print a spurious "Failure writing output" warning when it
-    # still has bytes left to send.
-    curl -fsSL "https://api.github.com/repos/${REPO}/releases" \
-        | grep '"tag_name": *"v[0-9][^"]*"' \
-        | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/' \
-        | head -n1
+    url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" \
+        || die "could not reach https://github.com/${REPO}/releases"
+    case "${url##*/}" in
+        v[0-9]*) printf '%s\n' "${url##*/}" ;;
+        *) die "the latest release has no binaries; set FURL_VERSION to a tag from https://github.com/${REPO}/releases" ;;
+    esac
 }
 
 main() {
@@ -65,7 +65,6 @@ main() {
     if [ -z "$tag" ]; then
         info "looking up the latest release..."
         tag="$(latest_tag)"
-        [ -n "$tag" ] || die "couldn't find a release to install; see https://github.com/${REPO}/releases"
     fi
 
     asset="furl-${tag}-${platform}.tar.gz"

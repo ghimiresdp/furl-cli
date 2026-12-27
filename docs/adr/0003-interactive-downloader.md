@@ -3,6 +3,9 @@
 **Date decided:** 2026-12-01
 **Status:** Proposed
 **Author:** Sudip Ghimire
+**Related issues:**
+[#7](https://github.com/ghimiresdp/furl-cli/issues/7) (resume),
+[#43](https://github.com/ghimiresdp/furl-cli/issues/43) (progress bars cut off)
 
 ---
 
@@ -26,8 +29,9 @@ way of an interactive experience:
   live terminal UI, whose redraws get mixed with stray lines.
 - **One progress bar per chunk.** `GraphicalProgressReporter` adds one
   bar per chunk to a `MultiProgress`. A 1 GB file at the default 10 MB
-  `max_chunk_size` makes ~100 bars, which floods the terminal. There is
-  no overall bar, speed, or ETA.
+  `max_chunk_size` makes ~100 bars, and those beyond the terminal height
+  are never shown ([#43](https://github.com/ghimiresdp/furl-cli/issues/43)).
+  There is no overall bar, speed, or ETA.
 - **No control while running.** The user cannot pause, cancel cleanly,
   or change the thread count. A failed chunk aborts the whole download
   and `fetch_into` deletes the file, so all progress is lost.
@@ -140,7 +144,7 @@ The CLI's reporter becomes a dashboard rather than a stack of bars:
  furl  ubuntu-26.04-desktop-amd64.iso
  ───────────────────────────────────────────────────────────────
  ████████████████████████░░░░░░░░░░░░░░  2.31 / 3.80 GiB   60.8%
- 48.2 MiB/s   ETA 0:31   workers 8/8   chunks 231/389   retries 1
+ 48.2 MiB/s   ETA 0:31   workers 8/8   chunks 231/390   retries 1
 
  #1 ██████████████░░░  7.9/10.0 MiB   #5 ████░░░░░░░░░░░  2.6/10.0 MiB
  #2 ███████░░░░░░░░░░  4.1/10.0 MiB   #6 ███████████████  9.8/10.0 MiB
@@ -184,9 +188,10 @@ How the engine honours each action:
 #### Pause (`p`)
 
 - Each worker waits on the `watch` before its next `stream.next()` read.
-- In-flight bytes stay buffered in memory.
-- If the server drops the idle connection, the chunk retries from
-  `start + downloaded` and appends to what is already buffered.
+- The engine writes received data to the file every 1 MB, so a paused
+  worker holds at most about 1 MB in memory.
+- If the server drops the idle connection, the chunk is requested again
+  from `start + downloaded` and writing continues at that position.
 - A download without range support (unknown size, single stream)
   cannot continue from the middle. If its connection drops while
   paused, it restarts from zero, and the user is told.
@@ -195,7 +200,8 @@ How the engine honours each action:
 
 - Workers stop pulling new indices. A worker in the middle of a chunk
   leaves it through `tokio::select!` on the control `watch` and drops
-  its stream; that chunk's buffered bytes are discarded.
+  its stream. The chunk counts as not downloaded, even though part of it
+  may already be in the file.
 - With `keep_partial`, the file and resume state are kept (see
   Layer 4).
 - Without it, the existing cleanup path deletes the file.
@@ -233,12 +239,11 @@ when stdin **and** stderr are TTYs and `--no-input` is not set.
   processing, so the terminal stops turning `\n` into `\r\n`. Any stray
   `println!` produces staircase output, which is one more reason Layer 1
   removes the engine's prints. On Windows, raw mode only changes input.
-- **indicatif may be affected too.** It draws its multi-line view with
-  `\n`, so the dashboard itself could staircase on Unix. This is
-  unverified. **Build a small test before starting Layer 3.** If it
-  breaks, there are two options:
-  - turn output processing (`OPOST`) back on after enabling raw mode,
-    on Unix only; or
+- **indicatif is not affected**, as far as tested. indicatif 0.18.6 drew
+  a three-line `MultiProgress` correctly on Linux with output processing
+  (`OPOST`) off. macOS and the real dashboard still have to be checked at
+  the start of Layer 3. If either breaks, there are two options:
+  - turn `OPOST` back on after enabling raw mode, on Unix only; or
   - skip full raw mode and turn off only line buffering and echo
     (`ICANON`, `ECHO`). This keeps output processing and leaves Ctrl+C
     as a normal signal.
@@ -277,8 +282,8 @@ pub struct ResumeState {
   different `-t` would otherwise map the saved chunk indices to
   different byte ranges and corrupt the file. Only the number of
   workers changes on resume.
-- Resume works at **chunk granularity**, which matches the engine
-  buffering each chunk in memory before writing.
+- Resume works at **chunk granularity**: a chunk that was only partly
+  downloaded is downloaded again. See Alternative C.
 
 **In furl-cli**, a sidecar `file.iso.furl` next to `file.iso` stores the
 state as TOML, using the `toml_edit`/`serde` the CLI already has:
@@ -643,8 +648,7 @@ The home screen and `furl list` share one row format:
   binary size and build time.
 - Terminal raw mode is fiddly across platforms (Windows console, tmux,
   and so on) and needs manual testing on each target in `release.yml`.
-- Pausing holds open connections, and buffered chunks keep their memory
-  (up to `threads × max_chunk_size`) while paused.
+- Pausing holds open connections, and about 1 MB of memory per worker.
 - The default for existing files moves from "overwrite" to "fail" when
   not on a TTY. This is a visible behaviour change.
 - The history folder records URLs and paths, which some users will
@@ -674,12 +678,16 @@ end be added later without engine changes.
 Passive key controls are always on in a TTY because they never block.
 Prompts that wait for the user are opt-in with `-i`.
 
-### C: Byte-level resume (write streamed bytes immediately)
+### C: Resume inside a chunk
 
-This gives finer resume granularity, but it changes `get_chunk` from
-"buffer, then write" to per-read seek+write under the file mutex, which
-causes more lock contention. **Deferred.** Chunk-level resume loses at
-most `threads × max_chunk_size` of work, which is acceptable.
+The engine writes to the file every 1 MB, so a resumed download could
+continue in the middle of a chunk instead of starting that chunk again.
+**Deferred.** The sidecar would need a position for every active chunk
+and an update for every 1 MB written, on top of a flush each time.
+Chunk-level resume loses at most `threads × max_chunk_size` of work,
+which is 40 MB with the defaults. Someone who sets a very large
+`--chunksize` loses more. If that turns out to matter, the positions can
+be added to the sidecar later without changing the rest of the design.
 
 ### D: Changing the worker count while downloading (`+`/`-` keys)
 
@@ -763,8 +771,8 @@ can read the same records.
 3. **`--on-existing` + conflict prompt**: closes the silent-overwrite
    gap.
 4. **Layer 3**: `DownloadControl`, key handling, chunk retries. Start
-   with the raw-mode test from the Layer 3 caveats, since its result
-   decides how keys are read.
+   by repeating the raw-mode check on macOS (see the Layer 3 caveats),
+   since its result decides how keys are read.
 5. **Layer 4 + `-i` wizard**: `ResumeState` in the engine, the sidecar
    in the CLI, and the full pre-flight.
 6. **Layer 5**: download history, `furl list`, and `furl resume`. Needs

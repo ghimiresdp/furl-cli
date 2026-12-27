@@ -1,89 +1,284 @@
-name: Build and attach release artifact
+# Pushing a tag like v0.11.0 publishes a release: the crates on crates.io, then
+# a GitHub release with the binaries that the install scripts download. See
+# "Releasing" in CONTRIBUTING.md.
+#
+# crates.io trusts this workflow by its file name, so do not rename it.
+name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
+  # A pull request that touches the release only checks the versions, the
+  # binaries and the install scripts.
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - scripts/install.*
+      - Cargo.lock
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Naming bash turns on pipefail, so a failure inside a pipe stops the job. It is
+# also there on Windows.
+defaults:
+  run:
+    shell: bash
 
 jobs:
+  version:
+    name: Check the versions
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      cli: ${{ steps.version.outputs.cli }}
+      core: ${{ steps.version.outputs.core }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compare the tag with the version of furl-cli
+        id: version
+        run: |
+          version_of() {
+            cargo metadata --no-deps --format-version 1 |
+              jq -r --arg name "$1" '.packages[] | select(.name == $name).version'
+          }
+          cli="$(version_of furl-cli)"
+          core="$(version_of furl-core)"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$cli" ]]; then
+            echo "::error::the tag is $GITHUB_REF_NAME but furl-cli has version $cli"
+            exit 1
+          fi
+          printf '%s\n' "tag=v$cli" "cli=$cli" "core=$core" | tee -a "$GITHUB_OUTPUT"
+
+      # The crates have separate versions. If furl-core changed but kept its
+      # version, `cargo install furl-cli` would use the old furl-core.
+      - name: Check that a changed furl-core has a new version
+        env:
+          CLI: ${{ steps.version.outputs.cli }}
+          CORE: ${{ steps.version.outputs.core }}
+        run: |
+          # Downloads a crate, or returns 1 if crates.io does not have it.
+          download() {
+            status="$(curl -sS -o "$RUNNER_TEMP/$1.crate" -w '%{http_code}' --retry 3 \
+              -A github-actions "https://static.crates.io/crates/$1/$1-$2.crate")"
+            case "$status" in
+            200) return 0 ;;
+            404) return 1 ;;
+            *) echo "::error::crates.io answered $status for $1" && exit 1 ;;
+            esac
+          }
+          if download furl-cli "$CLI"; then
+            echo "furl-cli $CLI is already on crates.io, so there is nothing to release"
+          elif download furl-core "$CORE"; then
+            tar -xzf "$RUNNER_TEMP/furl-core.crate" -C "$RUNNER_TEMP"
+            if ! diff -rq "$RUNNER_TEMP/furl-core-$CORE/src" crates/furl-core/src; then
+              echo "::error::furl-core changed since $CORE was published, so it needs a new version"
+              exit 1
+            fi
+          fi
+
+  ci:
+    name: CI
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/ci.yml
+
   build:
-    name: Build binary
-    runs-on: ${{ matrix.os }}
+    name: Build for ${{ matrix.platform }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
-            platform: linux-x86_64
-            cargo_target: x86_64-unknown-linux-gnu
-          - os: macos-14
-            platform: macos-x86_64
-            cargo_target: x86_64-apple-darwin
-          - os: macos-14
-            platform: macos-aarch64
-            cargo_target: aarch64-apple-darwin
-          - os: windows-latest
-            platform: windows-x86_64
-            cargo_target: x86_64-pc-windows-msvc
+          # Not ubuntu-latest: a newer Ubuntu can build a binary that does not
+          # start on older systems.
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          # macos-latest is fine: Rust sets the oldest macOS the binary runs on,
+          # and GitHub removes the runners for older versions every year.
+          - platform: macos-x86_64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+          - platform: macos-aarch64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+          - platform: windows-x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+    env:
+      VERSION: ${{ needs.version.outputs.cli }}
+      TARGET: ${{ matrix.target }}
+      # The install scripts look for these names.
+      ARCHIVE: furl-${{ needs.version.outputs.tag }}-${{ matrix.platform }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          target: ${{ matrix.cargo_target }}
-          override: true
+      - name: Install Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET" --no-self-update
+          rustup default stable
 
-      - name: Build (release)
-        run: cargo build --release --locked --target ${{ matrix.cargo_target }}
+      # No cache here: a release is built from its sources only.
+      - name: Build
+        run: cargo build --release --locked --bin furl --target "$TARGET"
 
-      - name: Package binary (unix)
+      # CI tests on Linux only, so download a real file on every system. macOS
+      # runs the x86_64 binary with Rosetta.
+      - name: Check the binary
+        run: |
+          furl="target/$TARGET/release/furl"
+          [[ "$("$furl" --version)" == "furl-cli $VERSION" ]]
+          file="furl-v0.10.0-linux-x86_64.tar.gz"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/v0.10.0/$file"
+          "$furl" "$url" -o "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "$url" | cmp - "$RUNNER_TEMP/$file"
+
+      # The install scripts are part of the release. This version is not out
+      # yet, so they install an older one here.
+      - name: Check the install script
+        env:
+          FURL_VERSION: v0.10.0
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            powershell -ExecutionPolicy ByPass -File scripts/install.ps1
+            furl="$LOCALAPPDATA/furl/bin/furl"
+          else
+            sh scripts/install.sh
+            furl="$HOME/.local/bin/furl"
+          fi
+          [[ "$("$furl" --version)" == "furl-cli ${FURL_VERSION#v}" ]]
+
+      - name: Package (Linux, macOS)
         if: runner.os != 'Windows'
         run: |
-          mkdir -p artifacts
-          cp target/${{ matrix.cargo_target }}/release/furl artifacts/
-          tar -czf artifacts/furl-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz -C artifacts furl
+          mkdir dist
+          tar -czvf "dist/$ARCHIVE.tar.gz" -C "target/$TARGET/release" furl
 
-      - name: Package binary (windows)
+      - name: Package (Windows)
         if: runner.os == 'Windows'
-        shell: powershell
+        shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force artifacts
-          Copy-Item -Path target\${{ matrix.cargo_target }}\release\furl.exe -Destination artifacts\
-          Compress-Archive -Path artifacts\furl.exe -DestinationPath artifacts\furl-${{ github.ref_name }}-${{ matrix.platform }}.zip
+          New-Item -ItemType Directory dist
+          Compress-Archive "target/$env:TARGET/release/furl.exe" "dist/$env:ARCHIVE.zip"
 
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: furl-cli-${{ matrix.platform }}
-          path: |
-            artifacts/*.tar.gz
-            artifacts/*.zip
+          name: furl-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
 
-  publish_release_asset:
-    name: Attach artifact to GitHub release
-    needs: build
+  crates:
+    name: Publish to crates.io
+    if: github.ref_type == 'tag'
+    needs: [version, ci, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Trusted publishing: crates.io gives this workflow a short-lived token.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      # A version can be uploaded only once. Skipping the ones already there
+      # lets furl-core keep its version, and lets this job run again.
+      - name: Find the crates to publish
+        id: find
+        env:
+          CLI: ${{ needs.version.outputs.cli }}
+          CORE: ${{ needs.version.outputs.core }}
+        run: |
+          args=()
+          for crate in "furl-core/$CORE" "furl-cli/$CLI"; do
+            status="$(curl -sS -o /dev/null -w '%{http_code}' --retry 3 \
+              -A github-actions "https://crates.io/api/v1/crates/$crate")"
+            case "$status" in
+            200) echo "$crate is already on crates.io" ;;
+            404) args+=(-p "${crate%/*}") ;;
+            *) echo "::error::crates.io answered $status for $crate" && exit 1 ;;
+            esac
+          done
+          echo "args=${args[*]}" | tee -a "$GITHUB_OUTPUT"
+
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+        if: steps.find.outputs.args != ''
+
+      - name: Publish
+        if: steps.find.outputs.args != ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          ARGS: ${{ steps.find.outputs.args }}
+        # Cargo sorts out the order and waits until each crate is available.
+        run: |
+          read -ra args <<< "$ARGS"
+          cargo publish --locked "${args[@]}"
+
+  github-release:
+    name: Create the GitHub release
+    needs: [version, crates]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          path: ./downloaded
+          path: dist
+          merge-multiple: true
 
-      - name: Create or update release and upload assets
-        uses: softprops/action-gh-release@v1
-        with:
-          # The README installs from releases/latest/download/install.{sh,ps1},
-          # so every release needs both scripts, under these names.
-          files: |
-            downloaded/**
-            scripts/install.sh
-            scripts/install.ps1
+      # The README installs from releases/latest/download/install.{sh,ps1}, so
+      # every release needs both scripts, under these names.
+      - name: Add the install scripts
+        run: cp scripts/install.sh scripts/install.ps1 dist/
+
+      - name: Create the release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          args=(--verify-tag --generate-notes --title "$TAG")
+          # The install links use the latest release, so it must be this one and
+          # never a pre-release like 0.11.0-rc.1.
+          if [[ "$TAG" == *-* ]]; then
+            args+=(--prerelease)
+          else
+            args+=(--latest)
+          fi
+          gh release create "$TAG" "${args[@]}" dist/*
+
+  install:
+    name: Install the release on ${{ matrix.runner }}
+    needs: [version, github-release]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      # One failing system must not hide the results of the others.
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      FURL_VERSION: ${{ needs.version.outputs.tag }}
+    steps:
+      - name: Run the install script as a user would
+        run: |
+          release="https://github.com/$GITHUB_REPOSITORY/releases/download/$FURL_VERSION"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            powershell -ExecutionPolicy ByPass -c "irm $release/install.ps1 | iex"
+            furl="$LOCALAPPDATA/furl/bin/furl"
+          else
+            curl -LsSf "$release/install.sh" | sh
+            furl="$HOME/.local/bin/furl"
+          fi
+          [[ "$("$furl" --version)" == "furl-cli ${FURL_VERSION#v}" ]]

@@ -61,6 +61,49 @@ branch and that there are no merge conflicts.
 - Submit a PR with a clear title and description
 - You can use the template at `.github/PULL_REQUEST_TEMPLATE.md` as a guide
 
+## Releasing
+
+For maintainers. `furl-cli` and `furl-core` have separate versions. A release is
+named after the version of `furl-cli`.
+
+1. Raise the versions on a new branch. This needs
+   [cargo-workspaces](https://crates.io/crates/cargo-workspaces), which asks for
+   the new version of each crate that changed since the last release and commits
+   the result:
+
+   ```shell
+   git switch -c release/0.11.0
+   cargo ws version --allow-branch 'release/*' --no-git-tag --no-git-push
+   ```
+
+   Open a PR for the branch. It builds the binaries for every platform, and
+   fails if `furl-core` changed but kept its version. Merge it into `main`.
+2. Tag the merged commit and push the tag:
+
+   ```shell
+   git switch main && git pull
+   git tag v0.11.0
+   git push origin v0.11.0
+   ```
+
+The [release workflow](.github/workflows/release.yml) does the rest. It checks
+that the tag matches the version, runs the CI checks, builds the binaries,
+publishes the crates on crates.io, creates the GitHub release with generated
+notes, and runs the install scripts on Linux, macOS and Windows. You can edit
+the release notes afterwards.
+
+Nothing is published if a check or a build fails. If a later job fails, fix the
+cause and re-run the failed jobs; crates that are already on crates.io are
+skipped. A version on crates.io can never be replaced, only yanked.
+
+A tag with a suffix, such as `v0.11.0-rc.1`, becomes a pre-release, which the
+install scripts do not pick unless asked.
+
+The workflow signs in to crates.io with
+[trusted publishing](https://crates.io/docs/trusted-publishing), so there is no
+token to store. Both crates trust the workflow file `release.yml` in this
+repository, so renaming it means changing that on crates.io too.
+
 ## Code of Conduct
 
 ### Purpose

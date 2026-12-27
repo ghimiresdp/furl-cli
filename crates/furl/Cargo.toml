@@ -17,13 +17,6 @@ name = "furl"
 path = "src/main.rs"
 
 [dependencies]
-# sibling workspace crate; version is bumped automatically by `cargo ws
-# version` (unlike a `workspace = true` dependency, which it can't see)
-furl-core = { version = "0.10.0", path = "../furl-core", features = [
-    "progress",
-    "serde",
-] }
-
 # external dependencies
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
@@ -36,6 +29,13 @@ dirs = "6.0.0"
 toml_edit = { version = "0.25.13", features = ["serde"] }
 rpassword = "7.3.1"
 
+# sibling workspace crate; version is bumped automatically by `cargo ws
+# version`, which can't see it in a `workspace = true` dependency or in an
+# inline table that spans several lines
+[dependencies.furl-core]
+version = "0.10.0"
+path = "../furl-core"
+features = ["progress", "serde"]
 
 [package.metadata.workspaces]
 independent = true

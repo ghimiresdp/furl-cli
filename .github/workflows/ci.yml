@@ -5,6 +5,8 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
+  # The release workflow runs these checks on the tag before publishing.
+  workflow_call:
 env:
   CARGO_TERM_COLOR: always
 jobs:
@@ -51,3 +53,20 @@ jobs:
           RUST_BACKTRACE: 1
         run: |
           cargo test --workspace --verbose
+
+  package:
+    name: Package the crates
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      # Builds each crate from the files that would be uploaded to crates.io.
+      - name: Package and build the crates
+        run: cargo package --locked -p furl-core -p furl-cli

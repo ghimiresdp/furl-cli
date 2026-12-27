@@ -35,7 +35,8 @@ it from source.
 
 The install script downloads the right pre-built binary for your OS/architecture
 from the [latest release](https://github.com/ghimiresdp/furl-cli/releases/latest)
-and puts it on your `PATH`. No Rust toolchain required.
+and puts it on your `PATH`. No Rust toolchain required. The Linux binary is
+static, so it runs on any x86_64 distribution, including older ones.
 
 Linux / macOS:
 
